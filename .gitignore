@@ -12,3 +12,6 @@ labctl/data/lab-access.log
 
 # Dashboard/simulator local run artifacts
 *.access.log
+DOCUMENTATION.md
+learning.md
+SESSION_OVERVIEW.md
