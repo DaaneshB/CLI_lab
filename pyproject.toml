@@ -1,0 +1,36 @@
+[project]
+name = "labctl"
+version = "0.1.0"
+description = "Spin up and tear down Docker-based vulnerable practice targets for a personal cybersecurity home lab."
+requires-python = ">=3.10"
+dependencies = [
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+# `pip install -e ".[dashboard]"` pulls Flask for the SIEM dashboard
+# (dashboard/) and the demo simulator (tools/). The core CLI stays
+# dependency-light (pyyaml only); the dashboard is strictly optional.
+dashboard = [
+    "flask>=3.0",
+]
+
+[project.scripts]
+labctl = "labctl.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.package-data]
+labctl = ["data/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
