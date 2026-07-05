@@ -1,0 +1,16 @@
+# Bundled catalog of known-vulnerable practice targets for labctl.
+# Add your own entries here -- labctl just reads this file, no code changes needed.
+targets:
+  - name: juice-shop
+    image: bkimminich/juice-shop
+    description: "OWASP Juice Shop -- modern vulnerable web app (broad OWASP Top 10 coverage)"
+    ports:
+      3000: 3000
+    notes: "Once running, open http://localhost:3000"
+
+  - name: dvwa
+    image: vulnerables/web-dvwa
+    description: "Damn Vulnerable Web Application -- classic PHP/MySQL vuln trainer"
+    ports:
+      80: 8080
+    notes: "Once running, open http://localhost:8080 (default login admin/password, set security level to 'low' on first visit)"
