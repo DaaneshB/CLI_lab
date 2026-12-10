@@ -20,6 +20,10 @@ import re
 from datetime import datetime
 from typing import Iterator, Optional
 
+from urllib.parse import unquote_plus as _unquote_plus
+
+from labctl import siem
+
 # One regex for the whole combined line. Non-greedy request/UA fields so an
 # embedded quote (attack payloads love quotes) can't swallow later fields;
 # the surrounding literal `" ` / ` "` anchors keep each field bounded.
@@ -109,22 +113,59 @@ def read_events(path: str, target: Optional[str] = None, limit: Optional[int] = 
     return events
 
 
-# Signature table for flagging hostile requests against the lab targets.
-# These are the same attack classes the vulnerable apps exist to teach, so
-# seeing them classified on the dashboard is the point — it shows the range
-# is being exercised. Patterns are matched case-insensitively against the
-# decoded request path + user-agent. Kept small and readable on purpose; the
-# heavy lifting of a real IPS lives in a different project.
-_SIGNATURES: list[tuple[str, tuple[str, ...]]] = [
-    ("SQL Injection", ("' or '1'='1", "union select", " or 1=1", "'--", "waitfor delay", "; drop table")),
-    ("Cross-Site Scripting", ("<script", "javascript:", "onerror=", "onload=", "<svg")),
-    ("Path Traversal", ("../", "..\\", "/etc/passwd", "/etc/shadow", "\\windows\\system32")),
-    ("Command Injection", (";id", "|id", "$(", "&&whoami", ";cat ")),
-    ("Local/Remote File Include", ("php://", "file://", "=http://", "=https://")),
-]
+# Signature table. Generated from the soc-platform Sigma rule set -- see
+# labctl/generated_signatures.py and INTEGRATION.md. Hand-editing this table is
+# no longer the right move: edit the Sigma rule and recompile, so the IPS gets
+# the same change from the same source.
+#
+# The literal fallback keeps labctl standalone. On a fresh clone with no
+# soc-platform checkout the generated module is absent and the classifier still
+# works, with the original hand-written signatures.
+try:
+    from labctl.generated_signatures import (
+        ATTACK_CLASSES as _ATTACK_CLASSES,
+        SCANNER_UAS as _GENERATED_UAS,
+        SIGNATURES as _GENERATED_SIGNATURES,
+    )
+    _SIGNATURES = [(label, patterns) for label, patterns in _GENERATED_SIGNATURES]
+    _SCANNER_UAS = tuple(_GENERATED_UAS)
+    ATTACK_CLASSES = dict(_ATTACK_CLASSES)
+    SIGNATURES_SOURCE = "generated"
+except ImportError:  # pragma: no cover - exercised by test_generated_signatures
+    _SIGNATURES = [
+        ("SQL Injection", ("' or '1'='1", "union select", " or 1=1", "'--",
+                           "waitfor delay", "; drop table")),
+        ("Cross-Site Scripting", ("<script", "javascript:", "onerror=", "onload=", "<svg")),
+        ("Path Traversal", ("../", "..\\", "/etc/passwd", "/etc/shadow",
+                            "\\windows\\system32")),
+        ("Command Injection", (";id", "|id", "$(", "&&whoami", ";cat ")),
+        ("Local/Remote File Include", ("php://", "file://", "=http://", "=https://")),
+    ]
+    _SCANNER_UAS = ("sqlmap", "nikto", "nmap", "nuclei", "dirbuster",
+                    "gobuster", "wpscan", "masscan", "hydra")
+    ATTACK_CLASSES = {}
+    SIGNATURES_SOURCE = "builtin"
 
-# User-agent substrings that identify automated scanners/exploit tools.
-_SCANNER_UAS = ("sqlmap", "nikto", "nmap", "nuclei", "dirbuster", "gobuster", "wpscan", "masscan", "hydra")
+
+def _normalize(text: str) -> str:
+    """Return the searchable form of a request string.
+
+    Percent-decodes **once**, then keeps both the raw and decoded forms so a
+    pattern matches whether or not the client encoded it. This closes the gap
+    found in Week 2: sqlmap sends `1%27%20OR%20%271%27=%271`, which never hit
+    the SQLi table because matching ran against the raw path.
+
+    Decoding once rather than recursively is deliberate. Recursive decoding
+    invents attacks that were never sent -- `%2525` collapses to `%`, and the
+    matcher ends up inspecting a string the client never transmitted.
+    """
+    if not text:
+        return ""
+    try:
+        decoded = _unquote_plus(text)
+    except Exception:  # noqa: BLE001 - malformed encoding must not kill matching
+        return text
+    return text if decoded == text else f"{text}\n{decoded}"
 
 
 def classify(event: dict) -> Optional[str]:
@@ -133,7 +174,9 @@ def classify(event: dict) -> Optional[str]:
     Scanner user-agents are reported even when the path looks benign, because
     an automated scanner hitting the lab is itself the signal worth surfacing.
     """
-    haystack = f"{event.get('path', '')} {event.get('raw_request', '')}".casefold()
+    haystack = _normalize(
+        f"{event.get('path', '')} {event.get('raw_request', '')}"
+    ).casefold()
     for label, needles in _SIGNATURES:
         if any(n in haystack for n in needles):
             return label
@@ -181,7 +224,14 @@ def follow(path: str, target: Optional[str] = None, poll_interval: float = 0.5,
                 for line in f:
                     parsed = parse_line(line, target=target)
                     if parsed:
-                        yield annotate(parsed)
+                        event = annotate(parsed)
+                        # Emit from follow(), not from annotate(). annotate() is
+                        # also called by the dashboard's per-request read path,
+                        # so hooking it there would re-emit the entire log on
+                        # every page refresh. follow() is the one place a line
+                        # is seen exactly once, as it arrives.
+                        siem.emit_request(event, target=target)
+                        yield event
                 position = f.tell()
         time.sleep(poll_interval)
 

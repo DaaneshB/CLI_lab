@@ -20,6 +20,16 @@ from labctl.catalog import Target
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
+#: Interface published ports are bound to.
+#:
+#: Loopback, not 0.0.0.0. The targets labctl runs are deliberately vulnerable
+#: -- Juice Shop, DVWA -- and `docker run -p 8080:80` publishes them on every
+#: interface. The README already said "don't expose the mapped ports beyond
+#: localhost unless you know exactly what you're doing"; this makes the tool
+#: obey its own rule instead of describing it. `--expose` is the deliberate
+#: way to say you know what you are doing.
+LOOPBACK = "127.0.0.1"
+
 
 class DockerError(Exception):
     """Raised when a docker command fails or docker isn't available."""
@@ -57,14 +67,57 @@ def is_running(target: Target, runner: Runner = _default_runner) -> bool:
     return target.container_name in result.stdout.splitlines()
 
 
-def start(target: Target, runner: Runner = _default_runner) -> None:
-    """Start a target's container. Raises DockerError if already running or on failure."""
+def port_in_use(port: int) -> bool:
+    """Is something already listening on this host port?
+
+    Checked before calling docker, because `docker run` on a taken port fails
+    with a wall of daemon text that does not say which port or what holds it.
+    """
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.3)
+        return probe.connect_ex((LOOPBACK, port)) == 0
+
+
+def conflicting_ports(target: Target) -> list[int]:
+    return [host for host in target.ports.values() if port_in_use(host)]
+
+
+def start(target: Target, runner: Runner = _default_runner,
+          expose: bool = False, check_ports: bool = True) -> None:
+    """Start a target's container.
+
+    Args:
+        expose: publish on every interface instead of loopback only. The
+            targets are intentionally vulnerable, so this is opt-in and the
+            caller is expected to have warned.
+        check_ports: probe host ports first so a conflict is reported in
+            terms of the port rather than a docker daemon error.
+
+    Raises DockerError if already running, on a port conflict, or on failure.
+    """
     if is_running(target, runner):
         raise DockerError(f"'{target.name}' is already running")
 
+    if check_ports:
+        taken = conflicting_ports(target)
+        if taken:
+            ports = ", ".join(str(p) for p in taken)
+            raise DockerError(
+                f"cannot start '{target.name}': host port(s) {ports} already in "
+                f"use. Stop whatever is listening, or change the host port in "
+                f"the catalog entry."
+            )
+
     args = ["docker", "run", "-d", "--rm", "--name", target.container_name]
     for container_port, host_port in target.ports.items():
-        args += ["-p", f"{host_port}:{container_port}"]
+        # The bind address is the point. Without it docker publishes on
+        # 0.0.0.0 and a known-exploitable app is reachable by anyone on the
+        # same network.
+        mapping = (f"{host_port}:{container_port}" if expose
+                   else f"{LOOPBACK}:{host_port}:{container_port}")
+        args += ["-p", mapping]
     args.append(target.image)
 
     result = _run(args, runner)
@@ -80,6 +133,31 @@ def stop(target: Target, runner: Runner = _default_runner) -> None:
     result = _run(["docker", "stop", target.container_name], runner)
     if result.returncode != 0:
         raise DockerError(f"failed to stop '{target.name}': {result.stderr.strip()}")
+
+
+def published_bindings(target: Target,
+                       runner: Runner = _default_runner) -> dict[str, str]:
+    """container port -> host binding, as docker actually has it.
+
+    Read back from the daemon rather than inferred from the catalog, so
+    "is this exposed?" is answered by what is running, not by what was asked
+    for. A container started by an older labctl is still on 0.0.0.0.
+    """
+    try:
+        result = _run(["docker", "port", target.container_name], runner)
+    except DockerError:
+        # Decoration on `status`, never the reason it fails: if docker cannot
+        # be reached, the caller has bigger problems and already knows.
+        return {}
+    if result.returncode != 0:
+        return {}
+    bindings: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        # "80/tcp -> 127.0.0.1:8080"
+        left, sep, right = line.partition(" -> ")
+        if sep:
+            bindings[left.strip()] = right.strip()
+    return bindings
 
 
 def list_running(targets: dict[str, Target], runner: Runner = _default_runner) -> list[str]:
