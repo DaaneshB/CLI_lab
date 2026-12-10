@@ -26,6 +26,16 @@ labctl = "labctl.cli:main"
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
+# Explicit, because this repository has three top-level directories -- the
+# CLI package, the dashboard, and a C++ exercise folder -- and setuptools
+# refuses to guess in a flat layout with more than one. Without this,
+# `pip install -e .` fails outright with "Multiple top-level packages
+# discovered", which means the console script below has never been
+# installable. Found the first time a virtual environment was built from
+# this file.
+[tool.setuptools.packages.find]
+include = ["labctl*"]
+
 [tool.setuptools.package-data]
 labctl = ["data/*.yaml"]
 

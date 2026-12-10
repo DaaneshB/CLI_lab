@@ -16,19 +16,40 @@ tracking, no VM support, no recon integration yet. See "Roadmap" below.
 
 ## Setup
 
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev,dashboard]"
+```
+
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -e ".[dev]" 2>/dev/null || pip install -r requirements-dev.txt
+source .venv/bin/activate
+pip install -e ".[dev,dashboard]"
 ```
+
+Or build this one alongside the other two projects in the workspace:
+`..\scripts\setup-venvs.ps1`.
+
+The `pip install -r requirements-dev.txt` fallback that used to be here is
+gone, and the reason is worth recording: `pip install -e .` had never
+actually worked. This repository has three top-level directories, and
+setuptools refuses to guess which is the package in a flat layout with more
+than one -- so the install failed with "Multiple top-level packages
+discovered" and the fallback quietly covered for it, which also meant the
+`labctl` console script below could not be installed. `pyproject.toml` now
+declares the package explicitly. Found the first time a virtual environment
+was built from that file.
 
 ## Usage
 
 ```bash
-labctl list              # see available targets
-labctl up juice-shop      # start a target
-labctl status              # see what's currently running
-labctl down juice-shop    # stop it
+labctl list                   # see available targets
+labctl up juice-shop          # start a target (loopback only)
+labctl up juice-shop --expose # publish on all interfaces -- warns, and means it
+labctl status                 # what's running, and where it is bound
+labctl down juice-shop        # stop it
+labctl down --all             # stop everything labctl started
 ```
 
 Or without installing: `python -m labctl.cli <command>` from the repo root.
@@ -50,9 +71,20 @@ targets:
 
 ## Safety note
 
-These are intentionally vulnerable applications. Only run them on a
-machine/network you control, and don't expose the mapped ports beyond
-`localhost` unless you know exactly what you're doing.
+These are intentionally vulnerable applications.
+
+**Ports bind `127.0.0.1` only.** `labctl up` publishes to loopback, so a
+target is reachable from this machine and nowhere else. That used to be a note
+asking you to be careful; it is now what the tool does.
+
+`--expose` publishes on every interface instead, and prints a warning each
+time. It exists for the case where the lab genuinely runs on a VM you reach
+over the network. On a shared network it makes a known-exploitable application
+reachable by anyone who can route to the host.
+
+`labctl status` reads the bindings back from docker rather than assuming, so a
+container started by an older version — or with `--expose` — is shown as
+`EXPOSED` rather than taken on trust.
 
 ## Running tests
 
