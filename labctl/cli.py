@@ -7,10 +7,12 @@ import os
 import pathlib
 import sys
 
+from labctl import attacks
 from labctl.catalog import CatalogError, Target, load_catalog
 from labctl.docker_backend import (
     LOOPBACK,
     DockerError,
+    is_running,
     list_running,
     logs,
     published_bindings,
@@ -67,6 +69,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     logs_parser = sub.add_parser("logs", help="Show a running target's container logs")
     logs_parser.add_argument("name", help="Target name (see `labctl list`)")
+
+    attack = sub.add_parser(
+        "attack",
+        help="Send real attack traffic at a running target, for the IPS to capture")
+    attack.add_argument("name", help="Target name (see `labctl list`)")
+    attack.add_argument("--count", type=int, default=len(attacks.PAYLOADS),
+                        help=f"requests to send, cycling the payload set "
+                             f"(default {len(attacks.PAYLOADS)}, max {attacks.MAX_COUNT})")
+    attack.add_argument("--delay", type=float, default=0.2,
+                        help="seconds between requests (default 0.2, minimum "
+                             f"{attacks.MIN_DELAY_SECONDS})")
+    attack.add_argument("--list", action="store_true",
+                        help="print the payloads and the signature each should "
+                             "trip, send nothing")
 
     return parser
 
@@ -275,6 +291,86 @@ def cmd_watch(args: argparse.Namespace, targets: dict[str, Target]) -> int:
     return 0
 
 
+def cmd_attack(args: argparse.Namespace, targets: dict[str, Target]) -> int:
+    """Send real attack requests at a running target.
+
+    The point is the IPS, not the target: these cross the loopback interface
+    as packets, which is the only way anything in this project exercises live
+    capture. Before this, `labctl up` started a container that fed the SIEM
+    nothing at all.
+    """
+    target = targets.get(args.name)
+    if target is None:
+        print(f"Unknown target '{args.name}'. Run `labctl list` to see "
+              f"available targets.", file=sys.stderr)
+        return 1
+
+    if args.list:
+        print(f"{len(attacks.PAYLOADS)} payloads, drawn from the IPS signature set:\n")
+        for payload in attacks.PAYLOADS:
+            print(f"  {payload.label:<22} {payload.method:<5} {payload.path[:58]}")
+            print(f"  {'':<22} carries: {payload.expects_pattern!r}")
+        print("\nEach carries a pattern from rules.json. The rule that fires "
+              "may be a\ndifferent one -- the matcher returns whichever "
+              "pattern ends earliest.")
+        return 0
+
+    try:
+        host, port = attacks.resolve_endpoint(target)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        running = is_running(target)
+    except DockerError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if not running:
+        print(f"Error: '{target.name}' is not running. Start it with "
+              f"`labctl up {target.name}`.", file=sys.stderr)
+        return 1
+
+    print(f"attacking {host}:{port} ({target.name})")
+    print(f"  {args.count} request(s), {args.delay}s apart")
+    print("  loopback only -- the host is not configurable")
+    print("  the IPS needs IPS_EXTRA_PORTS to cover this port; "
+          f"for {port} that is IPS_EXTRA_PORTS={port}\n")
+
+    delivered = failed = 0
+    first_error: str | None = None
+    try:
+        for index, attempt in enumerate(
+                attacks.run(target, count=args.count, delay=args.delay), start=1):
+            if attempt.delivered:
+                delivered += 1
+                print(f"  {index:>4}  {attempt.status}  {attempt.payload.label:<22} "
+                      f"{attempt.payload.expects_pattern!r}", flush=True)
+            else:
+                failed += 1
+                if first_error is None:
+                    first_error = attempt.error
+                print(f"  {index:>4}  ---  {attempt.payload.label:<22} "
+                      f"{attempt.error}", flush=True)
+    except KeyboardInterrupt:
+        print()
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"\nsent {delivered} request(s), {failed} failed")
+    if delivered and failed == 0:
+        print("Every request reached the target. If the IPS still reports 0 "
+              "packets,\nthe capture is the problem, not the traffic -- check "
+              f"IPS_EXTRA_PORTS covers {port}.")
+    if failed and not delivered:
+        print(f"Nothing reached {host}:{port}. First error: {first_error}\n"
+              f"The container reports as running, so check the published port "
+              f"with `labctl status`.", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -292,6 +388,7 @@ def main(argv: list[str] | None = None) -> int:
         "status": cmd_status,
         "logs": cmd_logs,
         "watch": cmd_watch,
+        "attack": cmd_attack,
     }
     return handlers[args.command](args, targets)
 
