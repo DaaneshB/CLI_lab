@@ -5,7 +5,7 @@ Regenerate with:
     soc-sigma compile --target labctl --out labctl/generated_signatures.py
 
 Source of truth: soc-platform/rules/*.yml
-Generated for 12 rules covering 11 attack classes.
+Generated for 14 rules covering 11 attack classes.
 
 No imports by design: labctl must run standalone, with no dependency on
 soc_core or on Sigma.
@@ -23,7 +23,10 @@ SIGNATURES: list[tuple[str, tuple[str, ...]]] = [
         "'--",
         'waitfor delay',
         '; drop table',
-        'sleep(',
+        'or sleep(',
+        'and sleep(',
+        ';sleep(',
+        '||sleep(',
         'benchmark(',
     )),
     ('Cross-Site Scripting Attempt', (
@@ -52,9 +55,10 @@ SIGNATURES: list[tuple[str, tuple[str, ...]]] = [
         '/etc/shadow',
         '-----begin rsa private key-----',
         '-----begin openssh private key-----',
-        'akia',
+        'aws_access_key_id',
+        'aws_secret_access_key',
         '.aws/credentials',
-        'id_rsa',
+        '.ssh/id_rsa',
         'jdbc:',
         'mongodb://',
         'postgres://',
@@ -67,7 +71,10 @@ SIGNATURES: list[tuple[str, tuple[str, ...]]] = [
         '; rm -rf /',
         'cmd.exe /c',
         '`id`',
-        'system(',
+        ';system(',
+        '|system(',
+        '=system(',
+        '`system(',
         ';cat ',
         '&&whoami',
         '|id',
@@ -102,17 +109,11 @@ SIGNATURES: list[tuple[str, tuple[str, ...]]] = [
         'file://',
         'data://text/plain',
         'expect://',
-        'page=http',
-        'file=http',
-        'include=http',
-        'template=http',
-        'path=http',
-        'doc=http',
     )),
     ('Brute Force Indicator', (
         'ssh-2.0-libssh',
-        'ssh-2.0-go',
-        'hydra',
+        '(hydra)',
+        'thc-hydra',
         'medusa/',
         'patator',
     )),
@@ -120,7 +121,7 @@ SIGNATURES: list[tuple[str, tuple[str, ...]]] = [
         'nmap nse',
         'nmap scripting engine',
         'port 127,0,0,1',
-        'masscan',
+        'masscan/1.',
     )),
     ('Automated Scanner Payload Signature', (
         'user-agent: sqlmap',
@@ -133,11 +134,11 @@ SIGNATURES: list[tuple[str, tuple[str, ...]]] = [
 ]
 
 SCANNER_UAS: tuple[str, ...] = (
+    '(hydra)',
     'dirbuster',
     'feroxbuster',
     'ffuf',
     'gobuster',
-    'hydra',
     'masscan',
     'nikto',
     'nmap',
@@ -148,6 +149,7 @@ SCANNER_UAS: tuple[str, ...] = (
 
 #: Classifier label -> soc_core taxonomy class uid.
 ATTACK_CLASSES: dict[str, str] = {
+    'AWS Access Key ID in Request': 'credential_access',
     'Automated Scanner Payload Signature': 'scanner',
     'Automated Scanner User-Agent': 'scanner',
     'Brute Force Indicator': 'brute_force',
@@ -158,6 +160,7 @@ ATTACK_CLASSES: dict[str, str] = {
     'OS Command Injection Attempt': 'cmd_injection',
     'Path Traversal Attempt': 'path_traversal',
     'Public Application Exploitation': 'exploit_public_app',
+    'Remote File Inclusion by Host Shape': 'file_inclusion',
     'SQL Injection Attempt': 'sqli',
     'Web Shell Upload or Invocation': 'webshell',
 }
