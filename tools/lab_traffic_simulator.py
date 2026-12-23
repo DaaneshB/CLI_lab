@@ -133,7 +133,7 @@ def default_log_path() -> str:
 
     Honours LABCTL_ACCESS_LOG so operators can point both halves at one path.
     Falls back to labctl/data/lab-access.log inside the package, alongside the
-    catalog and the offline state file the native build already uses.
+    catalog.
     """
     override = os.environ.get("LABCTL_ACCESS_LOG")
     if override:

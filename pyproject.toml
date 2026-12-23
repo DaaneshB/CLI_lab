@@ -13,7 +13,7 @@ dev = [
     "ruff>=0.6",
 ]
 # `pip install -e ".[dashboard]"` pulls Flask for the SIEM dashboard
-# (dashboard/) and the demo simulator (tools/). The core CLI stays
+# (dashboard/) and its tests. The core CLI stays
 # dependency-light (pyyaml only); the dashboard is strictly optional.
 dashboard = [
     "flask>=3.0",
@@ -26,8 +26,8 @@ labctl = "labctl.cli:main"
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
-# Explicit, because this repository has three top-level directories -- the
-# CLI package, the dashboard, and a C++ exercise folder -- and setuptools
+# Explicit, because this repository has several top-level directories -- the
+# CLI package, the dashboard, tools, tests -- and setuptools
 # refuses to guess in a flat layout with more than one. Without this,
 # `pip install -e .` fails outright with "Multiple top-level packages
 # discovered", which means the console script below has never been
@@ -44,3 +44,8 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
+
+# Spelled out, because ruff changes its default set between releases and CI
+# installs the newest one.
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]

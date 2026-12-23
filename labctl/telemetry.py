@@ -17,9 +17,8 @@ the target already writes, and adds no logging requirement to the target.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from datetime import datetime
-from typing import Iterator, Optional
-
 from urllib.parse import unquote_plus as _unquote_plus
 
 from labctl import siem
@@ -37,7 +36,7 @@ _COMBINED_RE = re.compile(
 _TS_FORMAT = "%d/%b/%Y:%H:%M:%S %z"
 
 
-def parse_line(line: str, target: Optional[str] = None) -> Optional[dict]:
+def parse_line(line: str, target: str | None = None) -> dict | None:
     """Parse one combined-format access-log line into a dict, or None.
 
     Args:
@@ -95,7 +94,7 @@ def _split_request(request: str) -> tuple[str, str, str]:
     return "-", request, ""
 
 
-def read_events(path: str, target: Optional[str] = None, limit: Optional[int] = None) -> list[dict]:
+def read_events(path: str, target: str | None = None, limit: int | None = None) -> list[dict]:
     """Parse a whole access-log file, skipping malformed lines.
 
     limit keeps only the last N parsed events, bounding memory on busy logs.
@@ -105,7 +104,7 @@ def read_events(path: str, target: Optional[str] = None, limit: Optional[int] = 
     from collections import deque
     events: deque[dict] = deque(maxlen=limit) if limit is not None else deque()
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 parsed = parse_line(line, target=target)
                 if parsed:
@@ -116,19 +115,16 @@ def read_events(path: str, target: Optional[str] = None, limit: Optional[int] = 
 
 
 # Signature table. Generated from the soc-platform Sigma rule set -- see
-# labctl/generated_signatures.py and INTEGRATION.md. Hand-editing this table is
+# labctl/generated_signatures.py. Hand-editing this table is
 # no longer the right move: edit the Sigma rule and recompile, so the IPS gets
 # the same change from the same source.
 #
-# The literal fallback keeps labctl standalone. On a fresh clone with no
-# soc-platform checkout the generated module is absent and the classifier still
-# works, with the original hand-written signatures.
+# The literal fallback keeps the classifier working, with the original
+# hand-written signatures, if the generated module is ever missing.
 try:
-    from labctl.generated_signatures import (
-        ATTACK_CLASSES as _ATTACK_CLASSES,
-        SCANNER_UAS as _GENERATED_UAS,
-        SIGNATURES as _GENERATED_SIGNATURES,
-    )
+    from labctl.generated_signatures import ATTACK_CLASSES as _ATTACK_CLASSES
+    from labctl.generated_signatures import SCANNER_UAS as _GENERATED_UAS
+    from labctl.generated_signatures import SIGNATURES as _GENERATED_SIGNATURES
     _SIGNATURES = [(label, patterns) for label, patterns in _GENERATED_SIGNATURES]
     try:
         # Regex-shaped rules (remote file inclusion, AWS keys). A module
@@ -141,7 +137,7 @@ try:
     _SCANNER_UAS = tuple(_GENERATED_UAS)
     ATTACK_CLASSES = dict(_ATTACK_CLASSES)
     SIGNATURES_SOURCE = "generated"
-except ImportError:  # pragma: no cover - exercised by test_generated_signatures
+except ImportError:  # pragma: no cover
     _SIGNATURES = [
         ("SQL Injection", ("' or '1'='1", "union select", " or 1=1", "'--",
                            "waitfor delay", "; drop table")),
@@ -179,7 +175,7 @@ def _normalize(text: str) -> str:
     return text if decoded == text else f"{text}\n{decoded}"
 
 
-def classify(event: dict) -> Optional[str]:
+def classify(event: dict) -> str | None:
     """Return an attack-class label for a request event, or None if benign.
 
     Scanner user-agents are reported even when the path looks benign, because
@@ -209,7 +205,7 @@ def annotate(event: dict) -> dict:
     return event
 
 
-def follow(path: str, target: Optional[str] = None, poll_interval: float = 0.5,
+def follow(path: str, target: str | None = None, poll_interval: float = 0.5,
            from_start: bool = False, emit: bool = False) -> Iterator[dict]:
     """Yield parsed+annotated events as they're appended (like `tail -f`).
 
@@ -222,6 +218,7 @@ def follow(path: str, target: Optional[str] = None, poll_interval: float = 0.5,
     comment here used to call follow() "the one place a line is seen exactly
     once", but every open dashboard tab runs its own follow(), so each tab
     re-emitted every request. `labctl watch` is the one caller that emits.
+    Each event then carries `siem_sent`, whether the SIEM took it.
 
     Only whole lines are consumed. A line caught mid-write used to be parsed
     as a fragment (and dropped) with the offset moved past it.
@@ -229,23 +226,37 @@ def follow(path: str, target: Optional[str] = None, poll_interval: float = 0.5,
     import os
     import time
 
-    position: Optional[int] = None
+    position: int | None = None
+    refused = 0
     while True:
         try:
             size = os.path.getsize(path)
-        except OSError:
+            if position is None:
+                with open(path, "rb"):
+                    pass  # say now if it cannot be read, not when it grows
+                position = 0 if from_start else size
+            if size < position:  # rotated or truncated
+                position = 0
+            chunk = b""
+            if size > position:
+                with open(path, "rb") as f:
+                    f.seek(position)
+                    chunk = f.read(size - position)
+        except FileNotFoundError:
+            position = 0  # whatever appears here next is new from its start
             time.sleep(poll_interval)
             continue
+        except OSError:
+            # Windows refuses a file that is being rotated, for a moment. One
+            # that stays unreadable is the caller's problem to hear about.
+            refused += 1
+            if refused >= 5:
+                raise
+            time.sleep(poll_interval)
+            continue
+        refused = 0
 
-        if position is None:
-            position = 0 if from_start else size
-        if size < position:  # rotated or truncated
-            position = 0
-
-        if size > position:
-            with open(path, "rb") as f:
-                f.seek(position)
-                chunk = f.read(size - position)
+        if chunk:
             consumed = chunk.rfind(b"\n") + 1
             position += consumed
             for raw in chunk[:consumed].splitlines():
@@ -254,7 +265,7 @@ def follow(path: str, target: Optional[str] = None, poll_interval: float = 0.5,
                 if parsed:
                     event = annotate(parsed)
                     if emit:
-                        siem.emit_request(event, target=target)
+                        event["siem_sent"] = siem.emit_request(event, target=target)
                     yield event
         time.sleep(poll_interval)
 

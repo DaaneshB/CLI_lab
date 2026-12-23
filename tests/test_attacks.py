@@ -27,6 +27,13 @@ def _target(ports=None) -> Target:
                   ports=ports if ports is not None else {3000: 3000})
 
 
+@pytest.fixture(autouse=True)
+def _published_as_the_catalog_says(monkeypatch):
+    """No docker here: answer as if each target runs where its entry says."""
+    monkeypatch.setattr(attacks, "published_bindings", lambda target: {
+        f"{c}/tcp": [f"127.0.0.1:{h}"] for c, h in target.ports.items()})
+
+
 # --- the payload set actually matches signatures --------------------------
 
 @pytest.mark.skipif(not RULES_PATH.exists(),
@@ -112,9 +119,23 @@ def test_a_target_with_no_ports_is_refused():
         attacks.resolve_endpoint(_target(ports={}))
 
 
-def test_the_port_comes_from_the_catalog_not_a_default():
-    _, port = attacks.resolve_endpoint(_target(ports={80: 8080}))
-    assert port == 8080
+def test_the_port_is_the_one_docker_reports_not_the_catalog(monkeypatch):
+    """The catalog can be edited while the container runs. Its new port may be
+    another service on this machine, and that is where the attacks went."""
+    monkeypatch.setattr(attacks, "published_bindings",
+                        lambda target: {"80/tcp": ["127.0.0.1:8080"]})
+    assert attacks.resolve_endpoint(_target(ports={80: 9999})) == ("127.0.0.1", 8080)
+
+
+@pytest.mark.parametrize("bindings", [
+    {},                                  # nothing published
+    {"443/tcp": ["127.0.0.1:8443"]},     # a port the catalog does not name
+    {"80/tcp": ["192.0.2.10:8080"]},     # not reachable through loopback
+])
+def test_no_loopback_binding_means_no_attack(monkeypatch, bindings):
+    monkeypatch.setattr(attacks, "published_bindings", lambda target: bindings)
+    with pytest.raises(ValueError, match="no port"):
+        attacks.resolve_endpoint(_target(ports={80: 8080}))
 
 
 def test_there_is_no_way_to_set_the_host():
@@ -153,6 +174,7 @@ def test_run_cycles_the_payload_set():
     sent = []
 
     def opener(*args, **kwargs):
+        assert args == ("127.0.0.1", 3000)
         conn = _FakeConn()
         sent.append(conn)
         return conn
@@ -162,6 +184,9 @@ def test_run_cycles_the_payload_set():
     assert len(results) == len(attacks.PAYLOADS) + 2
     assert all(r.delivered for r in results)
     assert results[0].payload.label == results[len(attacks.PAYLOADS)].payload.label
+    for conn, result in zip(sent, results, strict=True):
+        payload = result.payload
+        assert conn.sent == [(payload.method, payload.path, payload.body)]
 
 
 def test_a_connection_failure_is_reported_not_raised():

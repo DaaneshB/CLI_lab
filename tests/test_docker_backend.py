@@ -1,7 +1,7 @@
 """Tests for the docker_backend module.
 
 These use a fake `runner` callable instead of a real Docker daemon --
-there's no Docker available in CI/sandbox environments, and the whole
+the suite must not need Docker or touch the one on this machine, and the whole
 point of the Runner injection point in docker_backend.py is to make this
 testable without one. A human with Docker installed should still do a
 one-time manual smoke test (`labctl up juice-shop`) before trusting this
@@ -11,12 +11,25 @@ logic is correct, not that Docker itself behaves as documented.
 
 from __future__ import annotations
 
+import inspect
 import subprocess
+import sys
 
 import pytest
 
+from labctl import docker_backend
 from labctl.catalog import Target
-from labctl.docker_backend import published_bindings, DockerError, is_running, list_running, logs, start, stop
+from labctl.docker_backend import (
+    Container,
+    DockerError,
+    is_running,
+    list_running,
+    logs,
+    published_bindings,
+    running_containers,
+    start,
+    stop,
+)
 
 TARGET = Target(
     name="juice-shop",
@@ -72,6 +85,7 @@ def test_start_builds_correct_docker_run_command():
     run_cmd = [c for c in calls if c[:2] == ["docker", "run"]][0]
     assert "-p" in run_cmd
     assert "127.0.0.1:3000:3000" in run_cmd
+    assert "--rm" in run_cmd
     assert "3000:3000" not in run_cmd, "a bare mapping publishes on 0.0.0.0"
 
 def test_start_raises_if_already_running():
@@ -82,8 +96,8 @@ def test_start_raises_if_already_running():
 
 def test_start_raises_on_docker_failure():
     runner = FakeRunner({"ps": ("", 0), "run": ("", 1)})
-    with pytest.raises(DockerError):
-        start(TARGET, runner)
+    with pytest.raises(DockerError, match="failed to start"):
+        start(TARGET, runner, check_ports=False)
 
 
 def test_stop_raises_if_not_running():
@@ -137,22 +151,10 @@ def test_logs_raises_on_docker_failure():
         logs(TARGET, runner)
 
 
-def test_expose_restores_the_all_interfaces_binding():
-    """The opt-out has to actually opt out -- the genuine remote-VM case."""
-    calls: list[list[str]] = []
-
-    def fake_runner(args):
-        calls.append(args)
-        if args[:2] == ["docker", "ps"]:
-            return subprocess.CompletedProcess(args, 0, "", "")
-        return subprocess.CompletedProcess(args, 0, "id", "")
-
-    target = Target(name="dvwa", image="vulnerables/web-dvwa",
-                    description="", ports={80: 8080}, notes="")
-    start(target, fake_runner, expose=True, check_ports=False)
-    run_cmd = [c for c in calls if c[:2] == ["docker", "run"]][0]
-    assert "8080:80" in run_cmd
-    assert "127.0.0.1:8080:80" not in run_cmd
+def test_there_is_no_way_to_publish_beyond_loopback():
+    """These images are vulnerable on purpose. `start` once took `expose=True`;
+    AGENTS.md hard rule 5 says nothing may bind beyond localhost."""
+    assert set(inspect.signature(start).parameters) == {"target", "runner", "check_ports"}
 
 
 def test_port_conflict_is_reported_before_docker_is_called(monkeypatch):
@@ -178,17 +180,68 @@ def test_port_conflict_is_reported_before_docker_is_called(monkeypatch):
 def test_published_bindings_parses_docker_port_output():
     def fake_runner(args):
         return subprocess.CompletedProcess(
-            args, 0, "80/tcp -> 127.0.0.1:8080\n443/tcp -> 0.0.0.0:8443\n", "")
+            args, 0, "80/tcp -> 127.0.0.1:8080\n80/tcp -> 0.0.0.0:8081\n443/tcp -> 0.0.0.0:8443\n", "")
 
     target = Target(name="x", image="y", description="", ports={}, notes="")
     bindings = published_bindings(target, fake_runner)
-    assert bindings == {"80/tcp": "127.0.0.1:8080", "443/tcp": "0.0.0.0:8443"}
+    assert bindings == {"80/tcp": ["127.0.0.1:8080", "0.0.0.0:8081"],
+                        "443/tcp": ["0.0.0.0:8443"]}
 
 
-def test_published_bindings_is_never_the_reason_status_fails():
-    """It decorates `status`. If docker is gone the caller already knows."""
-    def missing_docker(args):
-        raise FileNotFoundError("docker")
+def test_a_failing_docker_port_is_not_an_absence_of_ports():
+    """`attack` would otherwise blame the container for docker's problem."""
+    with pytest.raises(DockerError, match="docker port failed"):
+        published_bindings(TARGET, FakeRunner({"port": ("", 1)}))
 
-    target = Target(name="x", image="y", description="", ports={}, notes="")
-    assert published_bindings(target, missing_docker) == {}
+
+def test_running_containers_reports_what_the_catalog_does_not_know():
+    runner = FakeRunner({"ps": ("labctl-old\tsome/image:1\n"
+                                "labctl-juice-shop\tbkimminich/juice-shop\n", 0)})
+    assert running_containers(runner) == [
+        Container("labctl-juice-shop", "bkimminich/juice-shop"),
+        Container("labctl-old", "some/image:1"),
+    ]
+    assert running_containers(runner)[1].name == "old"
+
+
+def test_logs_keeps_stderr_in_order_and_survives_bad_bytes(monkeypatch):
+    """Through a real process: a fake runner cannot show that a stream was
+    dropped. DVWA lost 17 of 46 log lines this way."""
+    script = ("import sys\n"
+              "for i in range(3):\n"
+              "    sys.stdout.buffer.write(b'out\\xff\\n'); sys.stdout.flush()\n"
+              "    sys.stderr.write('err\\n'); sys.stderr.flush()\n")
+    merged = docker_backend._merged_runner
+    monkeypatch.setattr(docker_backend, "is_running", lambda target, runner: True)
+    monkeypatch.setattr(docker_backend, "_merged_runner",
+                        lambda args: merged([sys.executable, "-c", script]))
+    assert logs(TARGET).splitlines() == ["out\ufffd", "err"] * 3
+
+
+def test_logs_failure_says_why():
+    def runner(args):
+        if args[1] == "ps":
+            return subprocess.CompletedProcess(args, 0, "labctl-juice-shop\n", "")
+        return subprocess.CompletedProcess(args, 1, "no such container\n", None)
+
+    with pytest.raises(DockerError, match="no such container"):
+        logs(TARGET, runner)
+
+
+def test_stop_reports_docker_refusing():
+    runner = FakeRunner({"ps": ("labctl-juice-shop\n", 0), "stop": ("", 1)})
+    with pytest.raises(DockerError, match="failed to stop"):
+        stop(TARGET, runner)
+
+
+@pytest.mark.parametrize("ask", [
+    lambda runner: is_running(TARGET, runner), running_containers])
+def test_a_failing_docker_ps_is_an_error_not_an_empty_lab(ask):
+    with pytest.raises(DockerError, match="docker ps failed"):
+        ask(FakeRunner({"ps": ("", 1)}))
+
+
+def test_running_containers_asks_for_the_image_and_ignores_other_names():
+    runner = FakeRunner({"ps": ("my-labctl-thing\tx\n", 0)})
+    assert running_containers(runner) == []
+    assert "{{.Names}}\t{{.Image}}" in runner.calls[0]
