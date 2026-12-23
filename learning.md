@@ -1,5 +1,8 @@
 # Learning Notes — Home Lab SIEM Dashboard
 
+> **Historical.** The dashboard described here (`dashboard/`, Flask) was removed on
+> 2026-12-23. The SIEM's dashboard shows this traffic now, fed by `labctl watch`.
+
 Working notes on what was added to labctl, how it works, and why it was
 built this way. Every decision here should survive an interview question.
 

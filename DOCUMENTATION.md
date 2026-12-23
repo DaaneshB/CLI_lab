@@ -36,7 +36,7 @@ labctl/
 ├── DOCUMENTATION.md              # this file
 ├── pyproject.toml                # Python packaging + tooling config
 ├── requirements.txt              # runtime dep (pyyaml)
-├── requirements-dev.txt          # dev deps (pytest, ruff, flask)
+├── requirements-dev.txt          # dev deps (pytest, ruff)
 │
 ├── labctl/                       # ── the CLI package ──
 │   ├── __init__.py               # __version__
@@ -50,7 +50,6 @@ labctl/
 │   └── data/
 │       └── catalog.yaml          # bundled target catalog
 │
-├── dashboard/                    # optional read-only Flask dashboard
 ├── tools/                        # access-log traffic simulator
 └── tests/                        # pytest suite
 ```
@@ -64,7 +63,7 @@ Requires Python 3.10+ and Docker (for real container operations).
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install -e ".[dev,dashboard]"    # pyyaml + pytest + ruff + flask
+pip install -e ".[dev]"              # pyyaml + pytest + ruff
 
 labctl list                          # or: python -m labctl.cli list
 labctl up juice-shop
@@ -76,8 +75,7 @@ ruff check .
 
 | Variable | Effect |
 |---|---|
-| `LABCTL_ACCESS_LOG` | Access log that `watch`, the dashboard and the simulator share. |
-| `LABCTL_DASHBOARD_PORT`, `LABCTL_DASHBOARD_MAX_EVENTS` | Dashboard port (5000) and how many requests it keeps (5000). |
+| `LABCTL_ACCESS_LOG` | Access log that `watch` and the simulator share. |
 | `LABCTL_SIEM_EMIT` | `0` turns the push to the SIEM off. |
 | `SOC_INGEST_HOST`, `SOC_INGEST_PORT` | Where the collector listens (default `127.0.0.1:5140`). |
 

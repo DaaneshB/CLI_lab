@@ -4,7 +4,7 @@ Why this exists
 ---------------
 `labctl up juice-shop` starts a container and nothing else. The only writer
 of the access log was the synthetic traffic simulator, so a *real* target
-produced no SIEM data at all -- the dashboard filled up anyway, from the
+produced no SIEM data at all -- its dashboard filled up anyway, from the
 simulator, which is why the gap went unnoticed. This closes the first half
 of it: real requests, over the loopback interface, where the IPS sniffer
 captures them as packets and writes detections to its own log, which

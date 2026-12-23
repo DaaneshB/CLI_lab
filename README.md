@@ -13,24 +13,38 @@ tracking, no VM support, no recon integration yet. See "Roadmap" below.
 
 - Python 3.10+
 - [Docker](https://docs.docker.com/get-docker/), installed and running,
-  with your user able to run `docker` without `sudo`
+  with your user able to run `docker` without `sudo`. On Windows and macOS
+  that is Docker Desktop; start it before `labctl up`.
+- Git
 
 ## Setup
 
+On Windows, in PowerShell:
+
 ```powershell
+git clone https://github.com/DaaneshB/CLI_lab
+cd CLI_lab
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -e ".[dev,dashboard]"
+pip install -e ".[dev]"
 ```
+
+If PowerShell says that running scripts is disabled, allow it for your user
+once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then activate
+again. Every new terminal needs the `cd` and the activation line.
+
+On Linux or macOS:
 
 ```bash
+git clone https://github.com/DaaneshB/CLI_lab
+cd CLI_lab
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev,dashboard]"
+pip install -e ".[dev]"
 ```
 
-Or build this one alongside the other two projects in the workspace:
-`..\scripts\setup-venvs.ps1`.
+If this checkout sits inside the [SIEM](https://github.com/DaaneshB/SIEM)'s,
+its `scripts\setup-venvs.ps1` sets up all three projects at once.
 
 The `pip install -r requirements-dev.txt` fallback that used to be here is
 gone, and the reason is worth recording: `pip install -e .` had never
@@ -44,6 +58,9 @@ was built from that file.
 
 ## Usage
 
+One at a time; `watch` runs until Ctrl+C. The first `up` of a target downloads
+its image, which can take minutes and prints nothing until it is done.
+
 ```bash
 labctl list                   # see available targets
 labctl up juice-shop          # start a target (loopback only, no internet)
@@ -55,7 +72,8 @@ labctl down juice-shop        # stop it
 labctl down --all             # stop everything named labctl-, asking about strangers
 ```
 
-Or without installing: `python -m labctl.cli <command>` from the repo root.
+Or without installing it: `pip install -r requirements.txt`, then
+`python -m labctl.cli <command>` from the repo root.
 
 ## Adding a target
 
@@ -112,41 +130,33 @@ tests confirm the command-building logic is correct, not that Docker
 itself is installed/working on your machine -- do one manual
 `labctl up juice-shop` after setup to confirm end-to-end.
 
-## SIEM Dashboard (v0.2)
+## Seeing the traffic
 
-A read-only, SOC-style web dashboard for watching the HTTP traffic hitting
-your lab targets: live request feed, attack classification (SQLi, XSS, path
-traversal, command injection, scanners), requests-over-time and attack-mix
-charts, top attacking sources, and lab status (which catalog targets are
-running).
+labctl has no dashboard of its own. `labctl watch` follows an access log in the
+combined format (what Apache, nginx and DVWA write) and sends each request to
+the [SIEM](https://github.com/DaaneshB/SIEM)'s collector on `127.0.0.1:5140`,
+and the SIEM's dashboard shows it on <http://127.0.0.1:5100>. Its README says
+how to start both. The SIEM is optional: without it, `watch` prints each
+request and says that nothing is being sent.
 
-```bash
-pip install -e ".[dashboard]"     # adds Flask; core CLI stays pyyaml-only
-python -m dashboard.app            # http://127.0.0.1:5000
-```
-
-It reads a combined-format access log (the format Apache/DVWA and nginx
-emit). Point it at a real container's access log via `LABCTL_ACCESS_LOG`, or
-use the bundled simulator below to demo it without Docker. The dashboard is
-strictly read-only — it cannot start, stop, or reconfigure a target — and
-binds to localhost only.
-
-### Demoing without Docker — traffic simulator
-
-`tools/lab_traffic_simulator.py` writes realistic benign + attack access-log
-lines to the log the dashboard tails, so you can show the SIEM live on any
-machine — no Docker, no containers, no real attack traffic. Every attack line
-it emits is run through the same `labctl.telemetry` classifier the dashboard
-uses, so nothing on screen is faked.
+A target started with `labctl up` keeps its log inside its container, so
+`watch` does not see it. For now the log is written by the traffic simulator,
+which needs no Docker and sends nothing over the network. In two terminals,
+both in this folder with the environment active:
 
 ```bash
-python tools/lab_traffic_simulator.py --rate 5 --attack-ratio 0.3
+labctl watch                                  # terminal 1
+python tools/lab_traffic_simulator.py         # terminal 2
 ```
+
+`watch` prints a line for each request, with the attack class if it is one. It
+starts with what is written from then on; `--from-start` reads the whole log.
+Both use `labctl/data/lab-access.log` unless `LABCTL_ACCESS_LOG` names another
+file. Every attack the simulator writes is one labctl's classifier recognises.
 
 Flags: `--rate` requests/sec, `--duration` seconds (0 = until Ctrl+C),
 `--attack-ratio`, `--seed` for reproducible runs, `--log-file` to override the
-path (defaults to `LABCTL_ACCESS_LOG` or a bundled location). Simulated
-sources use RFC 5737 documentation addresses.
+path. Simulated sources use RFC 5737 documentation addresses.
 
 ## Roadmap (not in v0.1)
 

@@ -1,5 +1,8 @@
 # labctl — Session Overview
 
+> **Historical.** The dashboard described here (`dashboard/`, Flask) was removed on
+> 2026-12-23. The SIEM's dashboard shows this traffic now, fed by `labctl watch`.
+
 ## Goal
 
 labctl is a CLI that spins up intentionally-vulnerable Docker targets (OWASP

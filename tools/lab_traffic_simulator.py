@@ -1,15 +1,13 @@
 """Generate realistic access-log traffic for the labctl targets.
 
-The labctl SIEM dashboard reads the access logs its vulnerable-app
-containers emit. That's great when Docker is running a target and someone is
-actually attacking it — but useless for a quick demo, an interview, or a
-machine without Docker. This simulator writes combined-format access-log
-lines (benign browsing plus attacks against the lab apps) so the dashboard
-can be shown live anywhere.
+`labctl watch` sends an access log to the SIEM as it grows. This simulator
+writes one, in the combined format (benign browsing plus attacks against the
+lab apps), so the SIEM can be shown live anywhere, without Docker and
+without anyone attacking anything.
 
 It mirrors labctl's existing "offline fallback" philosophy: no Docker, no
 containers, no real network — just the same log format a real target would
-produce, run through the same telemetry parser the dashboard uses. Nothing
+produce, run through the same telemetry parser `watch` uses. Nothing
 is faked downstream: a test pins that every attack line this simulator emits
 is actually flagged by telemetry.classify().
 
@@ -129,7 +127,7 @@ class LabTrafficSimulator:
 
 
 def default_log_path() -> str:
-    """Where the simulator writes and the dashboard reads by default.
+    """Where the simulator writes and `labctl watch` reads by default.
 
     Honours LABCTL_ACCESS_LOG so operators can point both halves at one path.
     Falls back to labctl/data/lab-access.log inside the package, alongside the
@@ -174,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.duration and time.time() - start >= args.duration:
                     break
                 line, _target, is_attack = sim.next_line(time.time())
-                # Line-buffered append + flush so the dashboard's tail sees each
+                # Line-buffered append + flush so `labctl watch` sees each
                 # request the instant it's generated, like a live server would.
                 fh.write(line + "\n")
                 fh.flush()

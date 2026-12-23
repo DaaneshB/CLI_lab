@@ -352,7 +352,7 @@ def cmd_watch(args: argparse.Namespace, targets: dict[str, Target]) -> int:
 
     `telemetry.follow()` is where the SIEM emit happens, and before this
     command nothing could run it -- so the live half of this project's SIEM
-    integration had no entry point. The dashboard still filled up, because
+    integration had no entry point. The SIEM's dashboard still filled up, because
     the SIEM can also read the log file directly, which is exactly why the
     gap was easy to miss.
 
