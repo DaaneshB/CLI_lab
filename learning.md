@@ -45,7 +45,8 @@ hostile ones, aggregates them, and tails the log live.
 - *A malformed timestamp keeps the event* (epoch=None) instead of discarding
   an otherwise-useful line.
 - *Classification is a small, readable signature table*, matched
-  case-insensitively against path + raw request, covering the attack classes
+  case-insensitively against path, raw request, User-Agent and Referer,
+  covering the attack classes
   the vulnerable apps exist to teach (SQLi, XSS, traversal, command
   injection, LFI/RFI) plus scanner user-agents (sqlmap, Nikto, ...). Scanner
   UAs are flagged even on benign-looking paths, because an automated scanner

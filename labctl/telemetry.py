@@ -184,7 +184,12 @@ def classify(event: dict) -> str | None:
     searchable = _normalize(
         f"{event.get('path', '')} {event.get('raw_request', '')}"
     )
-    haystack = searchable.casefold()
+    # An attack can sit in a header as well. The SIEM searches these two, but
+    # its Python collector takes no label from `labctl watch` to mean harmless.
+    # The price: what a browser loads after an attack (stylesheets, images)
+    # names the attacked page as its referer, and counts as an attack too.
+    headers = _normalize(f"{event.get('user_agent', '')}\n{event.get('referer', '')}")
+    haystack = f"{searchable}\n{headers}".casefold()
     for label, needles in _SIGNATURES:
         if any(n in haystack for n in needles):
             return label

@@ -38,6 +38,7 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
 
-      # The payload tests that need the IPS rules skip here, because this
-      # checkout has no sibling. They run only where both repositories are.
+      # The payload tests check every attack against the IPS's own rules, and
+      # skip when it is not beside this checkout.
+      - run: git clone --depth 1 https://github.com/DaaneshB/IPS ../IPS
       - run: python -m pytest
