@@ -36,6 +36,15 @@ def test_up_success(monkeypatch, capsys):
     assert "localhost:3000" in captured.out  # from the catalog's notes field
 
 
+def test_up_reports_ctrl_c(monkeypatch, capsys):
+    def interrupted(target, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_module, "start", interrupted)
+    assert cli_module.main(["up", "juice-shop"]) == 1
+    assert "Interrupted" in capsys.readouterr().err
+
+
 def test_up_propagates_docker_error(monkeypatch, capsys):
     def fake_start(target, **kwargs):
         raise DockerError("already running")
@@ -140,6 +149,7 @@ def test_status_no_targets_running(monkeypatch, capsys):
 def test_status_some_targets_running(monkeypatch, capsys):
     monkeypatch.setattr(cli_module, "running_containers", lambda: [JUICE])
     monkeypatch.setattr(cli_module, "published_bindings", lambda c: {})
+    monkeypatch.setattr(cli_module, "is_contained", lambda c: True)
     exit_code = cli_module.main(["status"])
     captured = capsys.readouterr()
     assert exit_code == 0
@@ -266,6 +276,20 @@ def test_watch_default_log_honours_the_environment(monkeypatch):
     assert cli.default_access_log().endswith("lab-access.log")
 
 
+@pytest.fixture(autouse=True)
+def pruned(monkeypatch):
+    """`down --all` also clears idle networks. Not on this machine's docker."""
+    calls: list[int] = []
+    monkeypatch.setattr(cli_module, "remove_idle_networks", lambda: calls.append(1))
+    return calls
+
+
+def test_down_all_clears_leftover_networks_even_with_nothing_running(monkeypatch, pruned):
+    monkeypatch.setattr(cli_module, "running_containers", lambda: [])
+    assert cli_module.main(["down", "--all"]) == 0
+    assert pruned == [1]
+
+
 # ---------------------------------------------------------------------------
 # containers the catalog no longer accounts for
 # ---------------------------------------------------------------------------
@@ -278,7 +302,27 @@ def stopped(monkeypatch):
     monkeypatch.setattr(cli_module, "published_bindings",
                         lambda c: {"80/tcp": ["127.0.0.1:8081", "0.0.0.0:8082"]})
     monkeypatch.setattr(cli_module, "stop", lambda c: names.append(c.name))
+    monkeypatch.setattr(cli_module, "is_contained", lambda c: c is not STRANGER)
     return names
+
+
+def test_status_says_which_container_is_not_contained(stopped, capsys):
+    assert cli_module.main(["status"]) == 0
+    stranger, juice = capsys.readouterr().out.split("  juice-shop")
+    assert "network: contained" in juice
+    assert "NOT CONTAINED" in stranger
+
+
+def test_status_keeps_the_bindings_when_the_network_is_unknown(
+        stopped, monkeypatch, capsys):
+    def broken(container):
+        raise DockerError("gone")
+
+    monkeypatch.setattr(cli_module, "is_contained", broken)
+    assert cli_module.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("0.0.0.0:8082  <-- EXPOSED") == 2
+    assert out.count("network: unknown (gone)") == 2
 
 
 def _answer(monkeypatch, reply):
@@ -316,9 +360,10 @@ def test_down_all_asks_about_an_unknown_container(
     assert ("Still running" in captured.err) is (code == 1)
 
 
-def test_down_all_yes_does_not_ask(stopped, monkeypatch):
+def test_down_all_yes_does_not_ask(stopped, monkeypatch, pruned):
     monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("asked"))
     assert cli_module.main(["down", "--all", "--yes"]) == 0
+    assert pruned == [1]
     assert stopped == ["juice-shop", "old-app"]
 
 

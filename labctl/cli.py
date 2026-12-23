@@ -13,10 +13,12 @@ from labctl.docker_backend import (
     LOOPBACK,
     Container,
     DockerError,
+    is_contained,
     is_running,
     list_running,
     logs,
     published_bindings,
+    remove_idle_networks,
     running_containers,
     start,
     stop,
@@ -60,7 +62,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="do not ask before stopping a container the catalog does not know"
     )
 
-    sub.add_parser("status", help="Show which targets are currently running")
+    sub.add_parser("status", help="Show what is running, where it is bound and "
+                                  "whether it is contained")
 
     watch = sub.add_parser(
         "watch",
@@ -131,10 +134,14 @@ def cmd_up(args: argparse.Namespace, targets: dict[str, Target]) -> int:
     except DockerError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print(f"\nInterrupted; see `labctl status` for '{target.name}'.", file=sys.stderr)
+        return 1
 
     print(f"Started '{target.name}' (bound to {LOOPBACK}).")
     for container_port, host_port in target.ports.items():
         print(f"  http://localhost:{host_port}  -> container port {container_port}")
+    print("  It has no route to the internet or to other targets.")
     if target.notes:
         print(f"  {target.notes}")
     return 0
@@ -175,6 +182,7 @@ def cmd_down(args: argparse.Namespace, targets: dict[str, Target]) -> int:
             return 1
 
         if not running:
+            remove_idle_networks()
             print("No labctl targets currently running.")
             return 0
 
@@ -202,6 +210,7 @@ def cmd_down(args: argparse.Namespace, targets: dict[str, Target]) -> int:
                 unsure = [c.name for c in ordered[index:]]
                 break
 
+        remove_idle_networks()
         if stopped:
             print("Stopped:")
             for name in stopped:
@@ -285,6 +294,16 @@ def cmd_status(args: argparse.Namespace, targets: dict[str, Target]) -> int:
                 print(f"      {container_port} -> {binding}{flag}")
         if not bindings:
             print("      (no published ports reported by docker)")
+        try:
+            contained = is_contained(container)
+        except DockerError as exc:
+            print(f"      network: unknown ({exc})")
+            continue
+        if contained:
+            print("      network: contained")
+        else:
+            print("      network: NOT CONTAINED  <-- may reach the internet or "
+                  "other containers")
     return 0
 
 
