@@ -88,6 +88,13 @@ def test_log4shell_is_detected():
     assert telemetry.classify(telemetry.parse_line(jndi)) is not None
 
 
+@pytest.mark.parametrize("field", ["referer", "user_agent"])
+def test_an_attack_in_a_header_is_an_attack(field):
+    event = telemetry.parse_line(BENIGN)
+    event[field] = "x%27%20union%20select%20null--"
+    assert telemetry.classify(event) == "SQL Injection Attempt"
+
+
 def test_classify_returns_none_for_benign():
     assert telemetry.classify(telemetry.parse_line(BENIGN)) is None
 

@@ -5,7 +5,7 @@ Regenerate with:
     soc-sigma compile --target labctl --out labctl/generated_signatures.py
 
 Source of truth: soc-platform/rules/*.yml
-Generated for 19 rules covering 11 attack classes.
+Generated for 14 rules covering 11 attack classes.
 
 No imports by design: labctl must run standalone, with no dependency on
 soc_core or on Sigma.
