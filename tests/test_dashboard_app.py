@@ -39,6 +39,7 @@ def test_no_write_routes_exist():
 
 
 def test_lab_route_returns_status_payload(tmp_path, monkeypatch):
+    monkeypatch.setattr("dashboard.lab_status.list_running", lambda targets: [])
     client = _client(tmp_path, monkeypatch)
     data = client.get("/api/lab").get_json()
     assert "targets" in data and "docker_available" in data

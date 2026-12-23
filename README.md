@@ -5,7 +5,8 @@ app targets, for personal cybersecurity practice at home. One command to
 start a target, one to stop it -- no manual `docker run` flag-juggling
 every time you want to practice.
 
-**Status: v0.1 (MVP).** Environment control only -- no findings/notes
+**Status: v0.1 (MVP).** Starts and stops targets, sends attack
+traffic at them, and feeds an access log to the SIEM. No findings/notes
 tracking, no VM support, no recon integration yet. See "Roadmap" below.
 
 ## Requirements
@@ -33,7 +34,7 @@ Or build this one alongside the other two projects in the workspace:
 
 The `pip install -r requirements-dev.txt` fallback that used to be here is
 gone, and the reason is worth recording: `pip install -e .` had never
-actually worked. This repository has three top-level directories, and
+actually worked. This repository has several top-level directories, and
 setuptools refuses to guess which is the package in a flat layout with more
 than one -- so the install failed with "Multiple top-level packages
 discovered" and the fallback quietly covered for it, which also meant the
@@ -46,10 +47,12 @@ was built from that file.
 ```bash
 labctl list                   # see available targets
 labctl up juice-shop          # start a target (loopback only)
-labctl up juice-shop --expose # publish on all interfaces -- warns, and means it
 labctl status                 # what's running, and where it is bound
+labctl logs juice-shop        # everything the container has written
+labctl attack juice-shop      # send attack requests at it, loopback only
+labctl watch                  # push the access log to the SIEM as it grows
 labctl down juice-shop        # stop it
-labctl down --all             # stop everything labctl started
+labctl down --all             # stop everything named labctl-, asking about strangers
 ```
 
 Or without installing: `python -m labctl.cli <command>` from the repo root.
@@ -77,14 +80,13 @@ These are intentionally vulnerable applications.
 target is reachable from this machine and nowhere else. That used to be a note
 asking you to be careful; it is now what the tool does.
 
-`--expose` publishes on every interface instead, and prints a warning each
-time. It exists for the case where the lab genuinely runs on a VM you reach
-over the network. On a shared network it makes a known-exploitable application
-reachable by anyone who can route to the host.
+There is no option to publish anywhere else. If the lab runs on a VM, reach it
+through an SSH tunnel (`ssh -L 3000:127.0.0.1:3000 <vm>`).
 
-`labctl status` reads the bindings back from docker rather than assuming, so a
-container started by an older version — or with `--expose` — is shown as
-`EXPOSED` rather than taken on trust.
+`labctl status` and `labctl down` ask docker, not the catalog. A container
+started by an older version on every interface is shown as `EXPOSED`, and one
+whose catalog entry has since been removed is still listed. If its image is not
+in the catalog either, `down` asks before stopping it (`--yes` answers for you).
 
 ## Running tests
 
@@ -98,43 +100,6 @@ so the suite doesn't require a real Docker daemon. That means passing
 tests confirm the command-building logic is correct, not that Docker
 itself is installed/working on your machine -- do one manual
 `labctl up juice-shop` after setup to confirm end-to-end.
-
-## Native build (C++, v0.2 — experimental)
-
-A native C++17 port lives under `cpp/`. It mirrors the Python CLI
-(`list`/`up`/`down`/`status`/`logs`) but is built around a shell-free process
-runner: `docker` is always launched with an explicit argv vector (POSIX
-`fork`/`execvp`, Windows `CreateProcess`), never a command string handed to a
-shell. Target names, images and ports read from the catalog therefore cannot
-be re-interpreted as shell syntax, so there is no command-injection surface.
-The catalog is parsed by a small purpose-built reader, keeping the port
-dependency-free (no YAML library on the trusted path).
-
-```bash
-cmake -S cpp -B cpp/build
-cmake --build cpp/build
-ctest --test-dir cpp/build        # runs the unit tests (fake docker runner)
-cpp/build/labctl list
-```
-
-The build copies `cpp/data/catalog.yaml` next to the binary; set
-`LABCTL_CATALOG` to point at a different catalog file.
-
-### Offline mode (no Docker)
-
-If the `docker` CLI isn't installed, the native build falls back to a local
-file-backed state store instead of failing: `up`/`down` record which targets
-are "running" in a plain-text file, and `status`/`list` read it back. This
-keeps labctl usable (and demoable) on a machine without Docker -- no
-containers are actually launched, and `logs` returns an offline placeholder.
-
-The state file lives next to the catalog (`data/labctl-state.txt`); override
-it with `LABCTL_STATE`. Backend selection is automatic but can be forced:
-
-```bash
-LABCTL_BACKEND=local  labctl up juice-shop   # force offline state store
-LABCTL_BACKEND=docker labctl up juice-shop   # force real Docker
-```
 
 ## SIEM Dashboard (v0.2)
 
@@ -177,4 +142,3 @@ sources use RFC 5737 documentation addresses.
 - Findings/notes log tied to each target and session
 - VM-based targets (VirtualBox/libvirt), not just Docker
 - Recon/scan runner (e.g. store `nmap` output against a target over time)
-- `labctl down --all` / cleanup of anything left running

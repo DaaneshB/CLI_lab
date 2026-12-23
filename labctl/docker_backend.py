@@ -5,7 +5,7 @@ depending on the `docker` Python SDK. That keeps labctl dependency-free
 (stdlib + pyyaml only) and means it behaves exactly like typing the
 commands yourself would -- easy to debug by hand if something goes wrong.
 
-Every function here takes an explicit `runner` callable (defaulting to
+Every function that calls docker takes an explicit `runner` callable (defaulting to
 subprocess.run) so tests can substitute a fake runner and exercise the
 command-building logic without needing a real Docker daemon.
 """
@@ -13,26 +13,40 @@ command-building logic without needing a real Docker daemon.
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from labctl.catalog import Target
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
+
+#: Every container labctl starts has this in front of its name.
+PREFIX = "labctl-"
 
 #: Interface published ports are bound to.
 #:
 #: Loopback, not 0.0.0.0. The targets labctl runs are deliberately vulnerable
 #: -- Juice Shop, DVWA -- and `docker run -p 8080:80` publishes them on every
 #: interface. The README already said "don't expose the mapped ports beyond
-#: localhost unless you know exactly what you're doing"; this makes the tool
-#: obey its own rule instead of describing it. `--expose` is the deliberate
-#: way to say you know what you are doing.
+#: localhost"; this makes the tool obey its own rule instead of describing it.
+#: There is no option to publish anywhere else (AGENTS.md, hard rule 5).
 LOOPBACK = "127.0.0.1"
 
 
 class DockerError(Exception):
     """Raised when a docker command fails or docker isn't available."""
+
+
+@dataclass(frozen=True)
+class Container:
+    """A running container with labctl's name prefix, in the catalog or not."""
+
+    container_name: str
+    image: str
+
+    @property
+    def name(self) -> str:
+        return self.container_name.removeprefix(PREFIX)
 
 
 @dataclass
@@ -42,8 +56,19 @@ class CommandResult:
     stderr: str
 
 
-def _default_runner(args: list[str]) -> "subprocess.CompletedProcess[str]":
-    return subprocess.run(args, capture_output=True, text=True, encoding="utf-8")
+def _default_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", check=False)
+
+
+def _merged_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+    """Like the default runner, with stderr folded into stdout in order.
+
+    `errors="replace"` because a container may write any bytes it likes, and
+    one bad byte should not turn `labctl logs` into a traceback.
+    """
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, encoding="utf-8", errors="replace", check=False)
 
 
 def _run(args: list[str], runner: Runner = _default_runner) -> CommandResult:
@@ -85,13 +110,10 @@ def conflicting_ports(target: Target) -> list[int]:
 
 
 def start(target: Target, runner: Runner = _default_runner,
-          expose: bool = False, check_ports: bool = True) -> None:
-    """Start a target's container.
+          check_ports: bool = True) -> None:
+    """Start a target's container, published on loopback only.
 
     Args:
-        expose: publish on every interface instead of loopback only. The
-            targets are intentionally vulnerable, so this is opt-in and the
-            caller is expected to have warned.
         check_ports: probe host ports first so a conflict is reported in
             terms of the port rather than a docker daemon error.
 
@@ -115,9 +137,7 @@ def start(target: Target, runner: Runner = _default_runner,
         # The bind address is the point. Without it docker publishes on
         # 0.0.0.0 and a known-exploitable app is reachable by anyone on the
         # same network.
-        mapping = (f"{host_port}:{container_port}" if expose
-                   else f"{LOOPBACK}:{host_port}:{container_port}")
-        args += ["-p", mapping]
+        args += ["-p", f"{LOOPBACK}:{host_port}:{container_port}"]
     args.append(target.image)
 
     result = _run(args, runner)
@@ -125,7 +145,7 @@ def start(target: Target, runner: Runner = _default_runner,
         raise DockerError(f"failed to start '{target.name}': {result.stderr.strip()}")
 
 
-def stop(target: Target, runner: Runner = _default_runner) -> None:
+def stop(target: Target | Container, runner: Runner = _default_runner) -> None:
     """Stop a target's container. Raises DockerError if it isn't running or on failure."""
     if not is_running(target, runner):
         raise DockerError(f"'{target.name}' is not running")
@@ -135,40 +155,53 @@ def stop(target: Target, runner: Runner = _default_runner) -> None:
         raise DockerError(f"failed to stop '{target.name}': {result.stderr.strip()}")
 
 
-def published_bindings(target: Target,
-                       runner: Runner = _default_runner) -> dict[str, str]:
-    """container port -> host binding, as docker actually has it.
+def published_bindings(target: Target | Container,
+                       runner: Runner = _default_runner) -> dict[str, list[str]]:
+    """container port -> host bindings, as docker actually has them.
+
+    A list, because one container port can be published more than once, and a
+    loopback binding must not hide a public one beside it.
 
     Read back from the daemon rather than inferred from the catalog, so
     "is this exposed?" is answered by what is running, not by what was asked
     for. A container started by an older labctl is still on 0.0.0.0.
     """
-    try:
-        result = _run(["docker", "port", target.container_name], runner)
-    except DockerError:
-        # Decoration on `status`, never the reason it fails: if docker cannot
-        # be reached, the caller has bigger problems and already knows.
-        return {}
+    result = _run(["docker", "port", target.container_name], runner)
     if result.returncode != 0:
-        return {}
-    bindings: dict[str, str] = {}
+        raise DockerError(f"docker port failed: {result.stderr.strip()}")
+    bindings: dict[str, list[str]] = {}
     for line in result.stdout.splitlines():
         # "80/tcp -> 127.0.0.1:8080"
         left, sep, right = line.partition(" -> ")
         if sep:
-            bindings[left.strip()] = right.strip()
+            bindings.setdefault(left.strip(), []).append(right.strip())
     return bindings
 
 
-def list_running(targets: dict[str, Target], runner: Runner = _default_runner) -> list[str]:
-    """Return the names of catalog targets that currently have a running container."""
+def running_containers(runner: Runner = _default_runner) -> list[Container]:
+    """Every running container with labctl's prefix, whatever the catalog says.
+
+    The catalog is a file people edit. Asking it what is running lost track of
+    a vulnerable container as soon as its entry was renamed or removed.
+    """
     result = _run(
-        ["docker", "ps", "--filter", "name=^labctl-", "--format", "{{.Names}}"],
+        ["docker", "ps", "--filter", f"name=^{PREFIX}", "--format",
+         "{{.Names}}\t{{.Image}}"],
         runner,
     )
     if result.returncode != 0:
         raise DockerError(f"docker ps failed: {result.stderr.strip()}")
-    running_container_names = set(result.stdout.splitlines())
+    containers = []
+    for line in result.stdout.splitlines():
+        name, _, image = line.partition("\t")
+        if name.startswith(PREFIX):
+            containers.append(Container(name, image))
+    return sorted(containers, key=lambda c: c.container_name)
+
+
+def list_running(targets: dict[str, Target], runner: Runner = _default_runner) -> list[str]:
+    """Return the names of catalog targets that currently have a running container."""
+    running_container_names = {c.container_name for c in running_containers(runner)}
     return [
         name
         for name, target in targets.items()
@@ -176,16 +209,20 @@ def list_running(targets: dict[str, Target], runner: Runner = _default_runner) -
     ]
 
 
-def logs(target: Target, runner: Runner = _default_runner) -> str:
-    """Return the logs for a target's running container.
+def logs(target: Target, runner: Runner | None = None) -> str:
+    """Return everything a target's running container has written.
+
+    Both of its streams, in the order they were written: servers commonly
+    log errors to stderr, and returning stdout alone dropped those lines.
 
     Raises DockerError if the target isn't currently running or the
     underlying `docker logs` command fails.
     """
-    if not is_running(target, runner):
+    if not is_running(target, runner or _default_runner):
         raise DockerError(f"'{target.name}' is not running")
 
-    result = _run(["docker", "logs", target.container_name], runner)
+    result = _run(["docker", "logs", target.container_name], runner or _merged_runner)
     if result.returncode != 0:
-        raise DockerError(f"failed to get logs for '{target.name}': {result.stderr.strip()}")
+        reason = (result.stderr or result.stdout or "").strip()
+        raise DockerError(f"failed to get logs for '{target.name}': {reason}")
     return result.stdout

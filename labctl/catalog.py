@@ -30,9 +30,8 @@ class Target:
     def container_name(self) -> str:
         """The Docker container name labctl uses for this target.
 
-        Prefixed so labctl can find its own containers with `docker ps
-        --filter name=labctl-` without accidentally touching unrelated
-        containers on the user's machine.
+        Prefixed so `docker ps --filter name=^labctl-` finds them and leaves
+        out everything else on the user's machine.
         """
         return f"labctl-{self.name}"
 
@@ -48,7 +47,10 @@ def load_catalog(path: Path | None = None) -> dict[str, Target]:
         raise CatalogError(f"Catalog file not found: {catalog_path}")
 
     with catalog_path.open(encoding="utf-8") as f:
-        raw = yaml.safe_load(f) or {}
+        try:
+            raw = yaml.safe_load(f) or {}
+        except (yaml.YAMLError, ValueError) as exc:  # ValueError: not UTF-8, bad date
+            raise CatalogError(f"Catalog file is not valid YAML: {exc}") from exc
 
     if not isinstance(raw, dict):
         raise CatalogError(f"Catalog file must be a mapping at the top level: {catalog_path}")
@@ -57,17 +59,24 @@ def load_catalog(path: Path | None = None) -> dict[str, Target]:
     if not targets_raw:
         raise CatalogError(f"Catalog file has no 'targets' entries: {catalog_path}")
 
+    if not isinstance(targets_raw, list):
+        raise CatalogError(f"'targets' must be a list: {catalog_path}")
+
     targets: dict[str, Target] = {}
     for entry in targets_raw:
         try:
             name = entry["name"]
             if name in targets:
                 raise CatalogError(f"Duplicate target name in catalog: {name!r}")
+            ports = {int(k): int(v) for k, v in entry.get("ports", {}).items()}
+            for port in (*ports, *ports.values()):
+                if not 0 < port < 65536:
+                    raise ValueError(f"port out of range: {port}")
             targets[name] = Target(
                 name=name,
                 image=entry["image"],
                 description=entry.get("description", ""),
-                ports={int(k): int(v) for k, v in entry.get("ports", {}).items()},
+                ports=ports,
                 notes=entry.get("notes", ""),
             )
         except KeyError as exc:

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        # the oldest version pyproject.toml promises, and the one development is on
+        python: ["3.10", "3.14"]
+    env:
+      LABCTL_SIEM_EMIT: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      # Before the dev extras arrive, so a new import outside pyyaml fails here.
+      # bash on Windows too: PowerShell only reports the last command's result.
+      - name: the CLI runs on its base install
+        shell: bash
+        run: |
+          pip install .
+          labctl list
+          python -I -c "import labctl.cli, labctl.telemetry, labctl.siem"
+
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+
+      # The payload tests that need the IPS rules skip here, because this
+      # checkout has no sibling. They run only where both repositories are.
+      - run: python -m pytest

@@ -53,8 +53,7 @@ def access_log_path() -> str:
 
     Both the simulator and the dashboard honour LABCTL_ACCESS_LOG so a single
     setting points them at the same file. The default sits beside the catalog
-    (labctl/data/lab-access.log), matching where the native build already
-    keeps its offline state file — one predictable place for lab runtime data.
+    (labctl/data/lab-access.log): one predictable place for lab runtime data.
     """
     import os
 

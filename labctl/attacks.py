@@ -22,9 +22,9 @@ not configurable:
   environment override. A generator that can be aimed is a scanner; this one
   can only ever reach a service on the loopback interface of the machine
   running it.
-* **The port must come from the catalog.** Only ports a catalog entry
-  declares are reachable, so it cannot be walked across arbitrary services
-  even on loopback.
+* **The port must belong to the target's own container.** The catalog names
+  the container port and docker says where that one is published, so it
+  cannot be walked across arbitrary services even on loopback.
 * **The target must be a labctl container, and running.** Checked before
   anything is sent.
 
@@ -40,11 +40,10 @@ import dataclasses
 import http.client
 import ipaddress
 import time
-
-from typing import Callable, Iterator, Optional
+from collections.abc import Callable, Iterator
 
 from labctl.catalog import Target
-from labctl.docker_backend import LOOPBACK
+from labctl.docker_backend import LOOPBACK, published_bindings
 
 #: Hard ceiling on requests per run, and on rate. These are not tuning knobs
 #: for throughput -- they exist so a mistyped --count cannot turn this into a
@@ -77,7 +76,7 @@ class Payload:
     #: expected, because the latter would be wrong about half the time.
     expects_rule: str
     expects_pattern: str
-    body: Optional[str] = None
+    body: str | None = None
 
     def wire(self) -> str:
         """The request text an inspector sees, near enough for verification.
@@ -105,8 +104,8 @@ class Payload:
 #: which would have read as a capture fault.
 #:
 #: So: patterns without spaces go in the URL raw, and patterns with spaces go
-#: in a request body, where spaces are legal. 70 of the 95 HTTP signatures
-#: can be reached the first way, 25 only the second.
+#: in a request body, where spaces are legal. Most HTTP signatures
+#: can be reached the first way, the rest only the second.
 PAYLOADS: tuple[Payload, ...] = (
     # --- raw in the URL (pattern contains no space) ---
     Payload("sqli-union-encoded", "GET",
@@ -176,8 +175,8 @@ class Attempt:
     """What happened to one request."""
 
     payload: Payload
-    status: Optional[int]
-    error: Optional[str] = None
+    status: int | None
+    error: str | None = None
 
     @property
     def delivered(self) -> bool:
@@ -191,16 +190,36 @@ class Attempt:
         return self.status is not None
 
 
-def resolve_endpoint(target: Target) -> tuple[str, int]:
-    """The loopback host and port to attack, or raise.
+def _loopback_port(target: Target) -> int | None:
+    """The host port docker publishes the target's first reachable port on."""
+    bindings = published_bindings(target)
+    for container_port in target.ports:
+        for binding in bindings.get(f"{container_port}/tcp", []):
+            address, _, host_port = binding.rpartition(":")
+            # 0.0.0.0 is what a labctl from before the loopback default left
+            # behind. It includes loopback, which is where this connects.
+            if address in (LOOPBACK, "0.0.0.0"):
+                return int(host_port)
+    return None
 
-    Returns the catalog's first published host port. Raises rather than
-    guessing a default, because a wrong port here is a run that sends real
-    attack traffic somewhere nobody intended.
+
+def resolve_endpoint(target: Target) -> tuple[str, int]:
+    """The loopback host and port the target's container really answers on.
+
+    Read back from docker, not taken from the catalog. The catalog says where
+    the next `up` will publish; if its port was edited while the container
+    kept running, that number belongs to nobody, or to something else on this
+    machine, and real attack traffic must not go there. Raises rather than
+    guessing for the same reason.
     """
     if not target.ports:
         raise ValueError(f"target {target.name!r} publishes no ports")
-    host_port = sorted(target.ports.values())[0]
+    host_port = _loopback_port(target)
+    if host_port is None:
+        raise ValueError(
+            f"docker reports no port of {target.name!r} published on "
+            f"{LOOPBACK}. Run `labctl down {target.name}` and then "
+            f"`labctl up {target.name}`.")
 
     # Belt and braces. LOOPBACK is a module constant, so this cannot fail
     # today -- it is here so that if anyone ever makes the host configurable,
@@ -208,11 +227,11 @@ def resolve_endpoint(target: Target) -> tuple[str, int]:
     # attack traffic at someone else's machine.
     if not ipaddress.ip_address(LOOPBACK).is_loopback:
         raise ValueError(f"refusing to attack non-loopback host {LOOPBACK!r}")
-    return LOOPBACK, int(host_port)
+    return LOOPBACK, host_port
 
 
 def send_one(host: str, port: int, payload: Payload,
-             opener: Optional[Callable[..., http.client.HTTPConnection]] = None) -> Attempt:
+             opener: Callable[..., http.client.HTTPConnection] | None = None) -> Attempt:
     """Send a single payload. Never raises -- the result carries the outcome.
 
     A connection error mid-run is information, not a reason to abandon the
@@ -248,7 +267,7 @@ def send_one(host: str, port: int, payload: Payload,
 
 
 def run(target: Target, count: int = len(PAYLOADS), delay: float = 0.2,
-        opener: Optional[Callable[..., http.client.HTTPConnection]] = None,
+        opener: Callable[..., http.client.HTTPConnection] | None = None,
         sleeper: Callable[[float], None] = time.sleep) -> Iterator[Attempt]:
     """Yield an Attempt per request, cycling the payload set.
 

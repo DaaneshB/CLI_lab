@@ -1,3 +1,5 @@
 -r requirements.txt
 pytest>=8.0
 ruff>=0.6
+# the dashboard tests import it; the CLI itself never does
+flask>=3.0
