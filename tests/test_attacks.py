@@ -36,14 +36,18 @@ def test_every_payload_pattern_is_a_real_signature():
     nothing."""
     rules = json.loads(RULES_PATH.read_text(encoding="utf-8"))
     patterns = {r["pattern"] for r in rules}
-    names = {r["name"] for r in rules}
+    pairs = {(r["name"], r["pattern"]) for r in rules}
     for payload in attacks.PAYLOADS:
         assert payload.expects_pattern in patterns, (
             f"{payload.label}: pattern {payload.expects_pattern!r} is not in "
             f"rules.json")
-        assert payload.expects_rule in names, (
-            f"{payload.label}: rule {payload.expects_rule!r} is not in "
-            f"rules.json")
+        # The name and the pattern must belong to the *same* entry. Generated
+        # names carry a positional suffix ("[9]") that shifts when a pattern
+        # is added or removed above it, so checking the name on its own
+        # passed while pointing at a different signature.
+        assert (payload.expects_rule, payload.expects_pattern) in pairs, (
+            f"{payload.label}: rule {payload.expects_rule!r} does not own "
+            f"pattern {payload.expects_pattern!r} in rules.json")
 
 
 def test_every_payload_puts_its_pattern_on_the_wire():

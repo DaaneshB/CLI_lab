@@ -5,7 +5,7 @@ Regenerate with:
     soc-sigma compile --target labctl --out labctl/generated_signatures.py
 
 Source of truth: soc-platform/rules/*.yml
-Generated for 14 rules covering 11 attack classes.
+Generated for 19 rules covering 11 attack classes.
 
 No imports by design: labctl must run standalone, with no dependency on
 soc_core or on Sigma.
@@ -130,6 +130,18 @@ SIGNATURES: list[tuple[str, tuple[str, ...]]] = [
         'sqlmap/',
         'nikto/',
         'nuclei/',
+    )),
+]
+
+#: Python `re` patterns, case-sensitive, searched over the raw
+#: and once-decoded request. Checked after SIGNATURES.
+REGEX_SIGNATURES: list[tuple[str, tuple[str, ...]]] = [
+    ('AWS Access Key ID in Request', (
+        'AKIA[0-9A-Z]{16}',
+    )),
+    ('Remote File Inclusion by Host Shape', (
+        '(page|file|include|template|path|doc|url|src)=https?://\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}',
+        '(page|file|include|template|path|doc)=https?://[^\\s&"]+\\.(txt|php|phtml|sh|pl|py|jsp|asp|aspx)\\b',
     )),
 ]
 

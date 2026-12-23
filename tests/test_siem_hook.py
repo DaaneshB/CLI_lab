@@ -84,12 +84,49 @@ def test_follow_emits_exactly_once_per_line(monkeypatch, tmp_path):
         '192.0.2.1 - - [03/Jul/2026:12:00:00 +0000] "GET /a HTTP/1.1" 200 1 "-" "-"\n'
         '192.0.2.2 - - [03/Jul/2026:12:00:01 +0000] "GET /b HTTP/1.1" 200 1 "-" "-"\n'
     )
-    gen = telemetry.follow(str(log), target="t", from_start=True, poll_interval=0.01)
+    gen = telemetry.follow(str(log), target="t", from_start=True,
+                           poll_interval=0.01, emit=True)
     next(gen)
     next(gen)
     gen.close()
     assert len(calls) == 2
     assert [c["path"] for c in calls] == ["/a", "/b"]
+
+
+def test_follow_does_not_emit_unless_asked(monkeypatch, tmp_path):
+    """Every dashboard tab runs its own follow(); each one used to re-emit
+    every request to the SIEM."""
+    calls = []
+    siem.reset()
+    monkeypatch.setattr(siem, "_emit_fn", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(siem, "_checked", True)
+    log = tmp_path / "access.log"
+    log.write_text(
+        '192.0.2.1 - - [03/Jul/2026:12:00:00 +0000] "GET /a HTTP/1.1" 200 1 "-" "-"\n')
+    gen = telemetry.follow(str(log), from_start=True, poll_interval=0.01)
+    next(gen)
+    gen.close()
+    assert calls == []
+
+
+def test_follow_waits_for_a_whole_line(tmp_path):
+    """A line caught mid-write was parsed as a fragment and skipped."""
+    import threading
+    import time
+    log = tmp_path / "access.log"
+    line = '192.0.2.1 - - [03/Jul/2026:12:00:00 +0000] "GET /a HTTP/1.1" 200 1 "-" "-"\n'
+    log.write_text(line[:30])
+
+    def finish():
+        time.sleep(0.1)
+        with open(log, "a") as f:
+            f.write(line[30:])
+
+    threading.Thread(target=finish).start()
+    gen = telemetry.follow(str(log), from_start=True, poll_interval=0.02)
+    event = next(gen)
+    gen.close()
+    assert event["path"] == "/a"
 
 
 def test_telemetry_imports_without_soc_core():

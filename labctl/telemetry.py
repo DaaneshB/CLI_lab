@@ -53,8 +53,9 @@ def parse_line(line: str, target: Optional[str] = None) -> Optional[dict]:
     try:
         epoch = datetime.strptime(ts_str, _TS_FORMAT).timestamp()
     except ValueError:
-        # A malformed timestamp shouldn't discard an otherwise-useful line;
-        # fall back to "now" so the event still surfaces, flagged by ts=None.
+        # A malformed timestamp shouldn't discard an otherwise-useful line.
+        # The event keeps its raw `timestamp` string and is flagged by
+        # `epoch` being None.
         epoch = None
 
     request = m.group("request")
@@ -99,7 +100,10 @@ def read_events(path: str, target: Optional[str] = None, limit: Optional[int] = 
 
     limit keeps only the last N parsed events, bounding memory on busy logs.
     """
-    events: list[dict] = []
+    # A bounded deque, so `limit` bounds memory as the docstring says; the
+    # list-then-slice it replaced parsed the whole file into memory first.
+    from collections import deque
+    events: deque[dict] = deque(maxlen=limit) if limit is not None else deque()
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -108,9 +112,7 @@ def read_events(path: str, target: Optional[str] = None, limit: Optional[int] = 
                     events.append(parsed)
     except FileNotFoundError:
         return []
-    if limit is not None and len(events) > limit:
-        events = events[-limit:]
-    return events
+    return list(events)
 
 
 # Signature table. Generated from the soc-platform Sigma rule set -- see
@@ -128,6 +130,14 @@ try:
         SIGNATURES as _GENERATED_SIGNATURES,
     )
     _SIGNATURES = [(label, patterns) for label, patterns in _GENERATED_SIGNATURES]
+    try:
+        # Regex-shaped rules (remote file inclusion, AWS keys). A module
+        # generated before they existed has no such table.
+        from labctl.generated_signatures import REGEX_SIGNATURES as _GENERATED_REGEX
+    except ImportError:
+        _GENERATED_REGEX = []
+    _REGEX_SIGNATURES = [(label, tuple(re.compile(p) for p in patterns))
+                         for label, patterns in _GENERATED_REGEX]
     _SCANNER_UAS = tuple(_GENERATED_UAS)
     ATTACK_CLASSES = dict(_ATTACK_CLASSES)
     SIGNATURES_SOURCE = "generated"
@@ -141,6 +151,7 @@ except ImportError:  # pragma: no cover - exercised by test_generated_signatures
         ("Command Injection", (";id", "|id", "$(", "&&whoami", ";cat ")),
         ("Local/Remote File Include", ("php://", "file://", "=http://", "=https://")),
     ]
+    _REGEX_SIGNATURES = []
     _SCANNER_UAS = ("sqlmap", "nikto", "nmap", "nuclei", "dirbuster",
                     "gobuster", "wpscan", "masscan", "hydra")
     ATTACK_CLASSES = {}
@@ -174,11 +185,16 @@ def classify(event: dict) -> Optional[str]:
     Scanner user-agents are reported even when the path looks benign, because
     an automated scanner hitting the lab is itself the signal worth surfacing.
     """
-    haystack = _normalize(
+    searchable = _normalize(
         f"{event.get('path', '')} {event.get('raw_request', '')}"
-    ).casefold()
+    )
+    haystack = searchable.casefold()
     for label, needles in _SIGNATURES:
         if any(n in haystack for n in needles):
+            return label
+    # Case-sensitive, as Sigma's `re` is: an AWS key ID is upper case.
+    for label, patterns in _REGEX_SIGNATURES:
+        if any(p.search(searchable) for p in patterns):
             return label
 
     ua = event.get("user_agent", "").casefold()
@@ -194,13 +210,21 @@ def annotate(event: dict) -> dict:
 
 
 def follow(path: str, target: Optional[str] = None, poll_interval: float = 0.5,
-           from_start: bool = False) -> Iterator[dict]:
+           from_start: bool = False, emit: bool = False) -> Iterator[dict]:
     """Yield parsed+annotated events as they're appended (like `tail -f`).
 
     Polls rather than using inotify so behaviour matches everywhere labctl
     already runs (Linux/macOS/Windows). Starts at end-of-file by default so a
     dashboard that has already backfilled history doesn't replay it; handles
     the file not existing yet and truncation/rotation (size shrinks -> rewind).
+
+    `emit=True` also pushes each event to the SIEM. Off by default: the
+    comment here used to call follow() "the one place a line is seen exactly
+    once", but every open dashboard tab runs its own follow(), so each tab
+    re-emitted every request. `labctl watch` is the one caller that emits.
+
+    Only whole lines are consumed. A line caught mid-write used to be parsed
+    as a fragment (and dropped) with the offset moved past it.
     """
     import os
     import time
@@ -219,20 +243,19 @@ def follow(path: str, target: Optional[str] = None, poll_interval: float = 0.5,
             position = 0
 
         if size > position:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
+            with open(path, "rb") as f:
                 f.seek(position)
-                for line in f:
-                    parsed = parse_line(line, target=target)
-                    if parsed:
-                        event = annotate(parsed)
-                        # Emit from follow(), not from annotate(). annotate() is
-                        # also called by the dashboard's per-request read path,
-                        # so hooking it there would re-emit the entire log on
-                        # every page refresh. follow() is the one place a line
-                        # is seen exactly once, as it arrives.
+                chunk = f.read(size - position)
+            consumed = chunk.rfind(b"\n") + 1
+            position += consumed
+            for raw in chunk[:consumed].splitlines():
+                parsed = parse_line(raw.decode("utf-8", errors="replace"),
+                                    target=target)
+                if parsed:
+                    event = annotate(parsed)
+                    if emit:
                         siem.emit_request(event, target=target)
-                        yield event
-                position = f.tell()
+                    yield event
         time.sleep(poll_interval)
 
 
