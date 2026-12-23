@@ -41,7 +41,7 @@ def test_lines_are_valid_combined_format():
 def test_every_generated_attack_is_flagged_by_the_real_classifier():
     """Honesty property: the demo must not show attacks the lab SIEM misses.
 
-    If a simulated attack line ever failed telemetry.classify(), the dashboard
+    If a simulated attack line ever failed telemetry.classify(), the demo
     would be inventing threats its own parser can't detect — the whole point
     of routing simulated traffic through the production classifier is that it
     can't.
@@ -67,7 +67,8 @@ def test_end_to_end_run_writes_parseable_log(tmp_path):
     )
     assert rc == 0
 
-    events = telemetry.read_events(str(log_file))
-    assert events, "simulator wrote no parseable events"
+    events = [telemetry.parse_line(line)
+              for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert events and all(events), "simulator wrote a line that does not parse"
     for ev in events:
         assert ev["src_ip"] and ev["method"]

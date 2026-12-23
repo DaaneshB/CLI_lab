@@ -70,8 +70,7 @@ def test_hook_passes_the_log_timestamp_not_wall_clock(monkeypatch):
 
 
 def test_annotate_does_not_emit(monkeypatch):
-    """annotate() is on the dashboard's per-request read path. Emitting there
-    would re-send the whole log on every page refresh."""
+    """Reading a request must not send it. Only follow(emit=True) does."""
     calls = []
     siem.reset()
     monkeypatch.setattr(siem, "_emit_fn", lambda **kw: calls.append(kw))
@@ -104,8 +103,7 @@ def test_follow_emits_exactly_once_per_line(monkeypatch, tmp_path):
 
 
 def test_follow_does_not_emit_unless_asked(monkeypatch, tmp_path):
-    """Every dashboard tab runs its own follow(); each one used to re-emit
-    every request to the SIEM."""
+    """Following a log only to read it must not send anything."""
     calls = []
     siem.reset()
     monkeypatch.setattr(siem, "_emit_fn", lambda **kw: calls.append(kw))
@@ -120,12 +118,13 @@ def test_follow_does_not_emit_unless_asked(monkeypatch, tmp_path):
 
 
 def test_follow_waits_for_a_whole_line(tmp_path):
-    """A line caught mid-write was parsed as a fragment and skipped."""
+    """A line caught mid-write was parsed as a fragment and skipped. One that
+    is no log line at all is skipped, and does not stop the ones after it."""
     import threading
     import time
     log = tmp_path / "access.log"
     line = '192.0.2.1 - - [03/Jul/2026:12:00:00 +0000] "GET /a HTTP/1.1" 200 1 "-" "-"\n'
-    log.write_text(line[:30])
+    log.write_text("junk\n" + line[:30])
 
     def finish():
         time.sleep(0.1)

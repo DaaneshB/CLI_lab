@@ -2,7 +2,7 @@
 
 labctl spins up intentionally-vulnerable web apps (Juice Shop, DVWA, ...).
 This module turns the access logs those containers emit into structured
-request events so the dashboard can show what traffic — benign and
+request events, so the SIEM can show what traffic — benign and
 malicious — is actually reaching the practice range.
 
 Input format: the NCSA "combined" log format that Apache (DVWA) and nginx
@@ -42,7 +42,7 @@ def parse_line(line: str, target: str | None = None) -> dict | None:
     Args:
         line: the raw log line.
         target: optional labctl target name this log belongs to, so the
-            dashboard can attribute traffic per target.
+            SIEM can attribute traffic per target.
     """
     m = _COMBINED_RE.match(line.strip())
     if not m:
@@ -92,26 +92,6 @@ def _split_request(request: str) -> tuple[str, str, str]:
     if len(parts) == 2:
         return parts[0], parts[1], ""
     return "-", request, ""
-
-
-def read_events(path: str, target: str | None = None, limit: int | None = None) -> list[dict]:
-    """Parse a whole access-log file, skipping malformed lines.
-
-    limit keeps only the last N parsed events, bounding memory on busy logs.
-    """
-    # A bounded deque, so `limit` bounds memory as the docstring says; the
-    # list-then-slice it replaced parsed the whole file into memory first.
-    from collections import deque
-    events: deque[dict] = deque(maxlen=limit) if limit is not None else deque()
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                parsed = parse_line(line, target=target)
-                if parsed:
-                    events.append(parsed)
-    except FileNotFoundError:
-        return []
-    return list(events)
 
 
 # Signature table. Generated from the soc-platform Sigma rule set -- see
@@ -215,14 +195,12 @@ def follow(path: str, target: str | None = None, poll_interval: float = 0.5,
     """Yield parsed+annotated events as they're appended (like `tail -f`).
 
     Polls rather than using inotify so behaviour matches everywhere labctl
-    already runs (Linux/macOS/Windows). Starts at end-of-file by default so a
-    dashboard that has already backfilled history doesn't replay it; handles
-    the file not existing yet and truncation/rotation (size shrinks -> rewind).
+    already runs (Linux/macOS/Windows). Starts at end-of-file by default so
+    history is not sent again; handles the file not existing yet and
+    truncation/rotation (size shrinks -> rewind).
 
-    `emit=True` also pushes each event to the SIEM. Off by default: the
-    comment here used to call follow() "the one place a line is seen exactly
-    once", but every open dashboard tab runs its own follow(), so each tab
-    re-emitted every request. `labctl watch` is the one caller that emits.
+    `emit=True` also pushes each event to the SIEM. Off by default, so that
+    reading a log has no side effect. `labctl watch` turns it on.
     Each event then carries `siem_sent`, whether the SIEM took it.
 
     Only whole lines are consumed. A line caught mid-write used to be parsed
@@ -273,72 +251,3 @@ def follow(path: str, target: str | None = None, poll_interval: float = 0.5,
                         event["siem_sent"] = siem.emit_request(event, target=target)
                     yield event
         time.sleep(poll_interval)
-
-
-def aggregate(events: list[dict], timeline_bucket_seconds: int = 60) -> dict:
-    """Reduce request events to the aggregates the dashboard renders.
-
-    Done server-side so the numbers are computed once, in one auditable place,
-    regardless of client.
-    """
-    from datetime import datetime as _dt
-
-    by_status_class: dict[str, int] = {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0, "other": 0}
-    by_attack: dict[str, int] = {}
-    by_target: dict[str, int] = {}
-    source_counts: dict[str, int] = {}
-    path_counts: dict[str, int] = {}
-    attacker_ips: dict[str, int] = {}
-    timeline: dict[str, dict[str, int]] = {}
-    total_bytes = 0
-    attack_total = 0
-
-    for ev in events:
-        status = ev.get("status")
-        bucket_name = f"{status // 100}xx" if isinstance(status, int) and 100 <= status < 600 else "other"
-        by_status_class[bucket_name] = by_status_class.get(bucket_name, 0) + 1
-
-        total_bytes += ev.get("size", 0) or 0
-
-        if ev.get("target"):
-            by_target[ev["target"]] = by_target.get(ev["target"], 0) + 1
-
-        if ev.get("src_ip"):
-            source_counts[ev["src_ip"]] = source_counts.get(ev["src_ip"], 0) + 1
-
-        if ev.get("path"):
-            key = ev["path"].split("?", 1)[0][:80]
-            path_counts[key] = path_counts.get(key, 0) + 1
-
-        attack = ev.get("attack") if "attack" in ev else classify(ev)
-        if attack:
-            attack_total += 1
-            by_attack[attack] = by_attack.get(attack, 0) + 1
-            if ev.get("src_ip"):
-                attacker_ips[ev["src_ip"]] = attacker_ips.get(ev["src_ip"], 0) + 1
-
-        epoch = ev.get("epoch")
-        if epoch:
-            bucket_epoch = int(epoch // timeline_bucket_seconds) * timeline_bucket_seconds
-            bucket_key = _dt.fromtimestamp(bucket_epoch).strftime("%H:%M")
-            b = timeline.setdefault(bucket_key, {"total": 0, "attacks": 0})
-            b["total"] += 1
-            if attack:
-                b["attacks"] += 1
-
-    top_sources = sorted(source_counts.items(), key=lambda kv: kv[1], reverse=True)[:10]
-    top_paths = sorted(path_counts.items(), key=lambda kv: kv[1], reverse=True)[:10]
-    top_attackers = sorted(attacker_ips.items(), key=lambda kv: kv[1], reverse=True)[:10]
-
-    return {
-        "total_requests": len(events),
-        "attack_requests": attack_total,
-        "total_bytes": total_bytes,
-        "by_status_class": by_status_class,
-        "by_attack": by_attack,
-        "by_target": by_target,
-        "top_sources": [{"ip": ip, "requests": n} for ip, n in top_sources],
-        "top_paths": [{"path": p, "requests": n} for p, n in top_paths],
-        "top_attackers": [{"ip": ip, "attacks": n} for ip, n in top_attackers],
-        "timeline": [{"time": k, **v} for k, v in sorted(timeline.items())],
-    }

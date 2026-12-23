@@ -10,7 +10,7 @@ dist/
 # Generated lab access log (simulator / live tail source)
 labctl/data/lab-access.log
 
-# Dashboard/simulator local run artifacts
+# Simulator run artifacts
 *.access.log
 DOCUMENTATION.md
 learning.md
