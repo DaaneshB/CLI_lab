@@ -278,13 +278,13 @@ def cmd_watch(args: argparse.Namespace, targets: dict[str, Target]) -> int:
     try:
         for event in telemetry.follow(path, target=args.target,
                                       poll_interval=args.poll_interval,
-                                      from_start=args.from_start):
+                                      from_start=args.from_start, emit=True):
             seen += 1
-            if event.get("attack_class"):
+            if event.get("attack"):
                 attacks += 1
             print(f"  {seen:>6}  {event.get('method','?'):<6} "
                   f"{str(event.get('path',''))[:48]:<48} "
-                  f"{event.get('attack_class') or ''}", flush=True)
+                  f"{event.get('attack') or ''}", flush=True)
     except KeyboardInterrupt:
         print()
     print(f"stopped: {seen} request(s) seen, {attacks} classified as attacks")
