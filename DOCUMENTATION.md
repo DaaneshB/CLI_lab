@@ -147,7 +147,8 @@ Failures in this layer surface as `CatalogError`.
 ### 5.2 Backend layer
 
 Free functions in `docker_backend.py`: `is_running`, `start`, `stop`,
-`running_containers`, `list_running`, `published_bindings`, `logs`. Each takes
+`running_containers`, `list_running`, `published_bindings`, `create_network`,
+`is_contained`, `logs` and a few helpers. Each one that calls docker takes
 an injectable `runner` (a `subprocess.run` wrapper by default) so tests can
 pass a fake. `running_containers` returns every container with the `labctl-`
 prefix; `list_running` narrows that to catalog names.
@@ -185,10 +186,10 @@ format result to stdout, exit 0
 | Command | What it does | Exit codes |
 |---|---|---|
 | `list` | Print every catalog target, marking running ones. Uses **one** `docker ps` for the whole listing. If Docker is unavailable, targets are shown with `[docker unavailable]`. | `0` |
-| `up <name>` | Start the target's container (`docker run -d --rm ...`), published on `127.0.0.1` only. | `0` ok · `1` unknown target / already running / docker error · `2` no name given |
-| `down <name>` | Stop the container. Works for a name `status` shows even if the catalog lost it. | `0` · `1` unknown / not running / declined / error, or no name given · `2` name together with `--all` |
-| `down --all` | Stop every running `labctl-` container. One that matches no catalog name or image is asked about first; `--yes` skips the question. | `0` all stopped · `1` docker error, or some failed or were left running |
-| `status` | List running `labctl-` containers with the bindings docker reports. | `0` · `1` docker error |
+| `up <name>` | Start the target's container (`docker run -d --rm ...`), published on `127.0.0.1` only, alone on a network with no route out, and stop it again if docker did not set that up. | `0` ok · `1` unknown target / already running / docker error · `2` no name given |
+| `down <name>` | Stop the container and remove its network. Works for a name `status` shows even if the catalog lost it. | `0` · `1` unknown / not running / declined / error, or no name given · `2` name together with `--all` |
+| `down --all` | Stop every running `labctl-` container and remove their networks. One that matches no catalog name or image is asked about first; `--yes` skips the question. | `0` all stopped · `1` docker error, or some failed or were left running |
+| `status` | List running `labctl-` containers with the bindings docker reports, and whether each is contained. | `0` · `1` docker error |
 | `logs <name>` | Print the container's logs, stdout and stderr. | `0` · `1` unknown / not running / error · `2` no name |
 | `watch` | Follow the access log and push each request to the SIEM; says when it is not sending. | `0` on Ctrl+C · `1` log cannot be read · `2` bad `--poll-interval` |
 | `attack <name>` | Send the attack payloads to the port docker reports for the target, loopback only. | `0` · `1` unknown / not running / docker error / no loopback port / bad `--count` / nothing delivered · `2` no name |
@@ -221,14 +222,20 @@ INPUT   argv = ["up", "juice-shop"]
   │     is_running? ── docker ps --filter name=^labctl-juice-shop$ --format {{.Names}}
   │        (empty output → not running)
   │     host port already taken? ─► raise DockerError naming the port
+  │     docker network create labctl-juice-shop, with a default route to nowhere,
+  │        no masquerading (a throwaway network comes first, to learn a free subnet)
   │     build argv:
   │        ["docker","run","-d","--rm","--name","labctl-juice-shop",
+  │         "--network","labctl-juice-shop","--dns","127.0.0.1",
+  │         "--cap-drop","NET_RAW",
   │         "-p","127.0.0.1:3000:3000","bkimminich/juice-shop"]
   │     spawn (no shell) ─► capture stdout(container id)/stderr, returncode
   │        returncode != 0 ─► raise DockerError("failed to start ...": <stderr>)
+  │     is_contained? ── docker inspect (no ─► remove it, raise DockerError)
   │
 OUTPUT  stdout: "Started 'juice-shop' (bound to 127.0.0.1)."
                 "  http://localhost:3000  -> container port 3000"
+                "  It has no route to the internet or to other targets."
                 "  Once running, open http://localhost:3000"     (from notes)
         exit 0
 ```

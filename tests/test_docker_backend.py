@@ -12,6 +12,7 @@ logic is correct, not that Docker itself behaves as documented.
 from __future__ import annotations
 
 import inspect
+import json
 import subprocess
 import sys
 
@@ -22,10 +23,12 @@ from labctl.catalog import Target
 from labctl.docker_backend import (
     Container,
     DockerError,
+    is_contained,
     is_running,
     list_running,
     logs,
     published_bindings,
+    remove_idle_networks,
     running_containers,
     start,
     stop,
@@ -63,41 +66,10 @@ def test_is_running_false_when_name_absent():
     assert is_running(TARGET, runner) is False
 
 
-def test_start_builds_correct_docker_run_command():
-    """Published ports bind loopback, not 0.0.0.0.
-
-    These images are intentionally vulnerable. `-p 3000:3000` publishes them
-    on every interface, which is what the README tells users not to do -- so
-    the tool should not do it on their behalf.
-    """
-    calls: list[list[str]] = []
-
-    def fake_runner(args):
-        calls.append(args)
-        if args[:2] == ["docker", "ps"]:
-            return subprocess.CompletedProcess(args, 0, "", "")
-        return subprocess.CompletedProcess(args, 0, "container-id", "")
-
-    target = Target(name="juice-shop", image="bkimminich/juice-shop",
-                    description="", ports={3000: 3000}, notes="")
-    start(target, fake_runner, check_ports=False)
-
-    run_cmd = [c for c in calls if c[:2] == ["docker", "run"]][0]
-    assert "-p" in run_cmd
-    assert "127.0.0.1:3000:3000" in run_cmd
-    assert "--rm" in run_cmd
-    assert "3000:3000" not in run_cmd, "a bare mapping publishes on 0.0.0.0"
-
 def test_start_raises_if_already_running():
     runner = FakeRunner({"ps": ("labctl-juice-shop\n", 0)})
     with pytest.raises(DockerError, match="already running"):
         start(TARGET, runner)
-
-
-def test_start_raises_on_docker_failure():
-    runner = FakeRunner({"ps": ("", 0), "run": ("", 1)})
-    with pytest.raises(DockerError, match="failed to start"):
-        start(TARGET, runner, check_ports=False)
 
 
 def test_stop_raises_if_not_running():
@@ -245,3 +217,267 @@ def test_running_containers_asks_for_the_image_and_ignores_other_names():
     runner = FakeRunner({"ps": ("my-labctl-thing\tx\n", 0)})
     assert running_containers(runner) == []
     assert "{{.Names}}\t{{.Image}}" in runner.calls[0]
+
+
+# ---------------------------------------------------------------------------
+# the network a target is alone on
+# ---------------------------------------------------------------------------
+
+NAME = "labctl-juice-shop"
+LABEL = f"labctl.target={NAME}"
+
+
+def _container(**changes):
+    host = {"Dns": ["127.0.0.1"], "Privileged": False, "CapAdd": None,
+            "CapDrop": ["CAP_NET_RAW"]}
+    networks = changes.pop("networks", [NAME])
+    return {"HostConfig": {**host, **changes},
+            "NetworkSettings": {"Networks": dict.fromkeys(networks, {})}}
+
+
+def _network(**changes):
+    config = {"Subnet": "172.30.0.0/28", "Gateway": "172.30.0.1",
+              "AuxiliaryAddresses": {"DefaultGatewayIPv4": "172.30.0.2"}}
+    return {"EnableIPv6": False, "Options": {docker_backend.MASQUERADE: "false"},
+            "IPAM": {"Config": [config]}, "Containers": {"id": {}}, **changes}
+
+
+class FakeDocker:
+    """Answers like a daemon where everything works, and records the calls."""
+
+    def __init__(self, running=False, subnet="172.30.0.0/16 ", container=None,
+                 network=None, fail=None):
+        self.calls: list[list[str]] = []
+        self.running, self.subnet, self.fail = running, subnet, fail
+        self.container = container or _container()
+        self.network = network or _network()
+
+    def __call__(self, args):
+        self.calls.append(args)
+        command = " ".join(args[1:3] if args[1] == "network" else args[1:2])
+        if command == self.fail:
+            return subprocess.CompletedProcess(args, 1, "", "it broke")
+        out = ""
+        if command == "ps" and self.running:
+            out = NAME
+        elif command == "inspect":
+            assert args[-1] == NAME
+            out = json.dumps(self.container)
+        elif command == "network inspect":
+            if "Subnet" in args[4]:
+                out = self.subnet
+            else:
+                assert args[-1] == NAME
+                out = json.dumps(self.network)
+        elif command == "run":
+            out = "c0ffee"
+        elif command == "network prune":
+            out = f"Deleted Networks:\n{NAME}\n"
+        return subprocess.CompletedProcess(args, 0, out + "\n", "")
+
+    def verbs(self):
+        return [" ".join(c[1:3] if c[1] == "network" else c[1:2]) for c in self.calls]
+
+
+PRUNE = ["docker", "network", "prune", "--force", "--filter", f"label={LABEL}"]
+
+
+def test_start_puts_the_target_alone_on_a_network_with_no_way_out():
+    """Compared whole. Losing any one flag still gives a working target, so
+    no other test would say that it is no longer contained."""
+    docker = FakeDocker()
+    start(TARGET, docker, check_ports=False)
+    assert docker.verbs() == [
+        "ps", "network prune", "network create", "network inspect", "network rm",
+        "network create", "run", "inspect", "network inspect"]
+    _, prune, probe, _, unprobe, create, run, _, _ = docker.calls
+    assert prune == PRUNE
+    # The first network is an ordinary one. Under the target's name, a second
+    # `up` at the wrong moment would start the target on it.
+    assert probe[:-1] == ["docker", "network", "create", "--ipv6=false", "--label", LABEL]
+    assert probe[-1].startswith("labctl-probe-")
+    assert unprobe == ["docker", "network", "rm", probe[-1]]
+    assert create == [
+        "docker", "network", "create", "--ipv6=false", "--label", LABEL,
+        "--subnet", "172.30.0.0/28", "--gateway", "172.30.0.1",
+        "--aux-address", "DefaultGatewayIPv4=172.30.0.2",
+        "--opt", "com.docker.network.bridge.enable_ip_masquerade=false", NAME]
+    assert run == [
+        "docker", "run", "-d", "--rm", "--name", NAME, "--network", NAME,
+        "--dns", "127.0.0.1", "--cap-drop", "NET_RAW",
+        "-p", "127.0.0.1:3000:3000", "bkimminich/juice-shop"]
+
+
+def test_a_small_subnet_is_used_whole():
+    docker = FakeDocker(subnet="10.9.0.8/29 ")
+    start(TARGET, docker, check_ports=False)
+    assert "10.9.0.8/29" in docker.calls[5]
+
+
+@pytest.mark.parametrize("subnet", ["", "fd00::/64 ", "junk", "10.0.0.0/30 "])
+def test_an_unusable_subnet_starts_nothing_and_leaves_nothing(subnet):
+    docker = FakeDocker(subnet=subnet)
+    with pytest.raises(DockerError, match="failed to create network"):
+        start(TARGET, docker, check_ports=False)
+    assert docker.verbs()[-1] == "network rm"
+
+
+def test_nothing_starts_without_its_network():
+    docker = FakeDocker(fail="network create")
+    with pytest.raises(DockerError, match="network.*it broke"):
+        start(TARGET, docker, check_ports=False)
+    assert "run" not in docker.verbs()
+
+
+class RunningOnceStarted(FakeDocker):
+    def __call__(self, args):
+        self.running = "run" in self.verbs()
+        return super().__call__(args)
+
+
+def test_a_target_that_came_up_uncontained_is_removed():
+    docker = RunningOnceStarted(container=_container(networks=["bridge"]))
+    with pytest.raises(DockerError, match="without its network containment"):
+        start(TARGET, docker, check_ports=False)
+    assert docker.calls[-2:] == [["docker", "rm", "--force", "c0ffee"], PRUNE]
+
+
+def test_an_uncontained_target_that_cannot_be_removed_is_shouted_about():
+    docker = RunningOnceStarted(container=_container(networks=["bridge"]), fail="rm")
+    with pytest.raises(DockerError, match="STILL BE RUNNING: it broke"):
+        start(TARGET, docker, check_ports=False)
+
+
+def test_a_target_that_exits_at_once_is_not_called_uncontained():
+    docker = FakeDocker(network=_network(Containers={}))
+    with pytest.raises(DockerError, match="exited right after starting"):
+        start(TARGET, docker, check_ports=False)
+
+
+@pytest.mark.parametrize("losses, starts", [(2, True), (9, False)])
+def test_losing_the_race_for_a_subnet_is_retried_a_few_times(losses, starts):
+    docker = FakeDocker()
+    left = [losses]
+
+    def runner(args):
+        result = docker(args)
+        if "--subnet" in args and left[0]:
+            left[0] -= 1
+            return subprocess.CompletedProcess(args, 1, "", "Pool overlaps with other one")
+        return result
+
+    if starts:
+        start(TARGET, runner, check_ports=False)
+        assert docker.verbs().count("network create") == 6
+    else:
+        with pytest.raises(DockerError, match="overlaps"):
+            start(TARGET, runner, check_ports=False)
+        assert "run" not in docker.verbs()
+
+
+def test_a_failed_start_removes_its_network_but_nobody_elses_container():
+    """`docker run` also fails because a second `up` got the name first."""
+    docker = FakeDocker(fail="run")
+    with pytest.raises(DockerError, match="failed to start"):
+        start(TARGET, docker, check_ports=False)
+    assert docker.verbs()[-2:] == ["run", "network prune"]
+
+
+def test_an_interrupted_check_does_not_leave_the_target_running():
+    docker = FakeDocker()
+
+    def interrupted(args):
+        if args[1] == "inspect":
+            raise KeyboardInterrupt
+        return docker(args)
+
+    with pytest.raises(KeyboardInterrupt):
+        start(TARGET, interrupted, check_ports=False)
+    assert docker.calls[-2:] == [["docker", "rm", "--force", "c0ffee"], PRUNE]
+
+
+def test_stop_waits_for_the_container_to_leave_the_network(monkeypatch):
+    naps = []
+    monkeypatch.setattr("time.sleep", naps.append)
+    docker = FakeDocker(running=True)
+    in_use = iter([True, True, False])
+
+    def runner(args):
+        result = docker(args)
+        if args[1:3] == ["network", "prune"] and next(in_use):
+            result.stdout = ""
+        return result
+
+    stop(TARGET, runner)
+    assert docker.calls[1:] == [["docker", "stop", NAME]] + [PRUNE] * 3
+    assert len(naps) == 2
+
+
+def test_down_all_prunes_only_networks_with_the_label():
+    docker = FakeDocker()
+    remove_idle_networks(runner=docker)
+    assert docker.calls == [["docker", "network", "prune", "--force",
+                             "--filter", "label=labctl.target"]]
+
+
+def test_is_contained_accepts_what_start_makes():
+    assert is_contained(TARGET, FakeDocker()) is True
+    older = FakeDocker(container=_container(CapDrop=["NET_RAW"]))   # docker's older spelling
+    assert is_contained(TARGET, older) is True
+
+
+@pytest.mark.parametrize("changes", [
+    {"networks": ["bridge"]},            # started by an older labctl
+    {"networks": [NAME, "bridge"]},      # connected to a second one by hand
+    {"networks": []},
+    {"Dns": None},
+    {"Dns": []},
+    {"Dns": ["192.0.2.53"]},
+    {"Dns": ["127.0.0.1", "192.0.2.53"]},
+    {"CapDrop": None},
+    {"CapAdd": ["CAP_NET_ADMIN"]},
+    {"Privileged": True},
+])
+def test_is_contained_notices_a_container_set_up_differently(changes):
+    assert is_contained(TARGET, FakeDocker(container=_container(**changes))) is False
+
+
+@pytest.mark.parametrize("changes", [
+    {"Options": {}},                     # docker leaves out what was not set
+    {"Options": {docker_backend.MASQUERADE: "true"}},
+    {"IPAM": {"Config": [{"Subnet": "172.30.0.0/28"}]}},
+    {"IPAM": {"Config": _network()["IPAM"]["Config"] * 2}},
+    {"EnableIPv6": True},
+    {"Containers": {"id": {}, "other": {}}},   # somebody connected another
+])
+def test_is_contained_notices_a_network_set_up_differently(changes):
+    assert is_contained(TARGET, FakeDocker(network=_network(**changes))) is False
+
+
+@pytest.mark.parametrize("answer", [None, [], {}])
+def test_is_contained_does_not_guess(answer):
+    docker = FakeDocker()
+    docker.container = answer
+    with pytest.raises(DockerError, match="unexpected answer"):
+        is_contained(TARGET, docker)
+
+    with pytest.raises(DockerError, match="unexpected answer"):
+        is_contained(TARGET, FakeRunner({"inspect": ("not json", 0)}))
+    with pytest.raises(DockerError, match="unexpected answer"):
+        is_contained(TARGET, FakeDocker(network=_network(Options=None)))
+
+
+def test_pruning_waits_for_another_prune_to_finish(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    docker, busy = FakeDocker(), [2]
+
+    def runner(args):
+        result = docker(args)
+        if busy[0]:
+            busy[0] -= 1
+            return subprocess.CompletedProcess(
+                args, 1, "", "Error: a prune operation is already running")
+        return result
+
+    assert NAME in remove_idle_networks(NAME, runner)
+    assert docker.calls == [PRUNE] * 3

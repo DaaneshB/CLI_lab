@@ -58,6 +58,7 @@ ruff check .
 | 2026-12-23 | Remove the C++ port: it published targets on every interface and nothing tested it in CI | DB |
 | 2026-12-23 | Remove `up --expose`: it contradicted hard rule 5 | DB |
 | 2026-12-23 | Remove labctl's own dashboard once the SIEM shows the same data (last step of the plan) | DB |
+| 2026-12-23 | Contain targets with a network of their own; no recording relay for now | DB |
 | 2026-12-23 | Targets run on demand, never around the clock | DB |
 
 ## Progress log
@@ -66,6 +67,8 @@ ruff check .
 - `watch` finds a collector that starts late or restarts, and says when it is
   not sending. `status` and `down` see containers the catalog no longer names.
   `attack` uses the port docker reports. `logs` keeps stderr. CI added.
+- Each target runs alone on a network with no route out, no masquerading, no
+  working resolver and no raw sockets. `up` and `status` read that back from docker.
 
 ### 2026-12-09
 - Process adopted. No code changes yet; improvements are task T2/T3.

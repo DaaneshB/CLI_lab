@@ -46,8 +46,8 @@ was built from that file.
 
 ```bash
 labctl list                   # see available targets
-labctl up juice-shop          # start a target (loopback only)
-labctl status                 # what's running, and where it is bound
+labctl up juice-shop          # start a target (loopback only, no internet)
+labctl status                 # what's running, where it is bound, whether it is contained
 labctl logs juice-shop        # everything the container has written
 labctl attack juice-shop      # send attack requests at it, loopback only
 labctl watch                  # push the access log to the SIEM as it grows
@@ -83,8 +83,19 @@ asking you to be careful; it is now what the tool does.
 There is no option to publish anywhere else. If the lab runs on a VM, reach it
 through an SSH tunnel (`ssh -L 3000:127.0.0.1:3000 <vm>`).
 
+**A target cannot call out.** Each one is alone on a network of its own, with
+no route to the internet or to another target, no name resolution and no raw
+sockets. `up` checks that and stops the target if it is not so.
+
+What it can still reach is the machine docker runs on: services there that
+listen on every interface, and ports that other containers publish on every
+interface. On Linux that machine is your host, so keep both on `127.0.0.1`. On
+Docker Desktop it is docker's own virtual machine. This is a fence around a web
+app, not a sandbox for malware.
+
 `labctl status` and `labctl down` ask docker, not the catalog. A container
-started by an older version on every interface is shown as `EXPOSED`, and one
+started by an older version can be on every interface, shown as `EXPOSED`, or on
+docker's shared network, shown as `NOT CONTAINED`: run `down` and `up` on it. One
 whose catalog entry has since been removed is still listed. If its image is not
 in the catalog either, `down` asks before stopping it (`--yes` answers for you).
 
