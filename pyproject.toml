@@ -12,12 +12,6 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
 ]
-# `pip install -e ".[dashboard]"` pulls Flask for the SIEM dashboard
-# (dashboard/) and the demo simulator (tools/). The core CLI stays
-# dependency-light (pyyaml only); the dashboard is strictly optional.
-dashboard = [
-    "flask>=3.0",
-]
 
 [project.scripts]
 labctl = "labctl.cli:main"
@@ -25,6 +19,16 @@ labctl = "labctl.cli:main"
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
+
+# Explicit, because this repository has several top-level directories -- the
+# CLI package, tools, tests -- and setuptools
+# refuses to guess in a flat layout with more than one. Without this,
+# `pip install -e .` fails outright with "Multiple top-level packages
+# discovered", which means the console script below has never been
+# installable. Found the first time a virtual environment was built from
+# this file.
+[tool.setuptools.packages.find]
+include = ["labctl*"]
 
 [tool.setuptools.package-data]
 labctl = ["data/*.yaml"]
@@ -34,3 +38,8 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
+
+# Spelled out, because ruff changes its default set between releases and CI
+# installs the newest one.
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]

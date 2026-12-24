@@ -1,15 +1,13 @@
 """Generate realistic access-log traffic for the labctl targets.
 
-The labctl SIEM dashboard reads the access logs its vulnerable-app
-containers emit. That's great when Docker is running a target and someone is
-actually attacking it — but useless for a quick demo, an interview, or a
-machine without Docker. This simulator writes combined-format access-log
-lines (benign browsing plus attacks against the lab apps) so the dashboard
-can be shown live anywhere.
+`labctl watch` sends an access log to the SIEM as it grows. This simulator
+writes one, in the combined format (benign browsing plus attacks against the
+lab apps), so the SIEM can be shown live anywhere, without Docker and
+without anyone attacking anything.
 
 It mirrors labctl's existing "offline fallback" philosophy: no Docker, no
 containers, no real network — just the same log format a real target would
-produce, run through the same telemetry parser the dashboard uses. Nothing
+produce, run through the same telemetry parser `watch` uses. Nothing
 is faked downstream: a test pins that every attack line this simulator emits
 is actually flagged by telemetry.classify().
 
@@ -70,11 +68,25 @@ def random_ip(rng: random.Random) -> str:
 
 
 def _apache_timestamp(epoch: float) -> str:
+    """Combined-log-format timestamp, in UTC, labelled +0000.
+
+    `gmtime`, not `localtime`. This used to split the fields with
+    `time.localtime()` and then label them `+0000`, with a comment claiming
+    that made the format timezone-independent -- which was exactly backwards:
+    it was the one thing that made the output depend on the writer's
+    timezone, and be wrong anywhere but UTC.
+
+    Every line claimed a UTC time that was really local, so on a machine at
+    UTC-8 each event landed in the store eight hours in the past, and
+    `soc-ingest health` reported a sensor that was receiving traffic as
+    "stale". Nothing errored; the timestamps were simply wrong. Found by
+    running the whole stack and noticing a live sensor described as silent
+    for eight hours.
+    """
     import time
-    lt = time.localtime(epoch)
-    # Fixed +0000 offset keeps the format stable and timezone-independent.
-    return (f"{lt.tm_mday:02d}/{_MONTHS[lt.tm_mon - 1]}/{lt.tm_year}:"
-            f"{lt.tm_hour:02d}:{lt.tm_min:02d}:{lt.tm_sec:02d} +0000")
+    ut = time.gmtime(epoch)
+    return (f"{ut.tm_mday:02d}/{_MONTHS[ut.tm_mon - 1]}/{ut.tm_year}:"
+            f"{ut.tm_hour:02d}:{ut.tm_min:02d}:{ut.tm_sec:02d} +0000")
 
 
 class LabTrafficSimulator:
@@ -115,11 +127,11 @@ class LabTrafficSimulator:
 
 
 def default_log_path() -> str:
-    """Where the simulator writes and the dashboard reads by default.
+    """Where the simulator writes and `labctl watch` reads by default.
 
     Honours LABCTL_ACCESS_LOG so operators can point both halves at one path.
     Falls back to labctl/data/lab-access.log inside the package, alongside the
-    catalog and the offline state file the native build already uses.
+    catalog.
     """
     override = os.environ.get("LABCTL_ACCESS_LOG")
     if override:
@@ -160,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.duration and time.time() - start >= args.duration:
                     break
                 line, _target, is_attack = sim.next_line(time.time())
-                # Line-buffered append + flush so the dashboard's tail sees each
+                # Line-buffered append + flush so `labctl watch` sees each
                 # request the instant it's generated, like a live server would.
                 fh.write(line + "\n")
                 fh.flush()
