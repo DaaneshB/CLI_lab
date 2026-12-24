@@ -2,7 +2,7 @@
 
 labctl spins up intentionally-vulnerable web apps (Juice Shop, DVWA, ...).
 This module turns the access logs those containers emit into structured
-request events so the dashboard can show what traffic — benign and
+request events, so the SIEM can show what traffic — benign and
 malicious — is actually reaching the practice range.
 
 Input format: the NCSA "combined" log format that Apache (DVWA) and nginx
@@ -17,8 +17,11 @@ the target already writes, and adds no logging requirement to the target.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from datetime import datetime
-from typing import Iterator, Optional
+from urllib.parse import unquote_plus as _unquote_plus
+
+from labctl import siem
 
 # One regex for the whole combined line. Non-greedy request/UA fields so an
 # embedded quote (attack payloads love quotes) can't swallow later fields;
@@ -33,13 +36,13 @@ _COMBINED_RE = re.compile(
 _TS_FORMAT = "%d/%b/%Y:%H:%M:%S %z"
 
 
-def parse_line(line: str, target: Optional[str] = None) -> Optional[dict]:
+def parse_line(line: str, target: str | None = None) -> dict | None:
     """Parse one combined-format access-log line into a dict, or None.
 
     Args:
         line: the raw log line.
         target: optional labctl target name this log belongs to, so the
-            dashboard can attribute traffic per target.
+            SIEM can attribute traffic per target.
     """
     m = _COMBINED_RE.match(line.strip())
     if not m:
@@ -49,8 +52,9 @@ def parse_line(line: str, target: Optional[str] = None) -> Optional[dict]:
     try:
         epoch = datetime.strptime(ts_str, _TS_FORMAT).timestamp()
     except ValueError:
-        # A malformed timestamp shouldn't discard an otherwise-useful line;
-        # fall back to "now" so the event still surfaces, flagged by ts=None.
+        # A malformed timestamp shouldn't discard an otherwise-useful line.
+        # The event keeps its raw `timestamp` string and is flagged by
+        # `epoch` being None.
         epoch = None
 
     request = m.group("request")
@@ -90,52 +94,88 @@ def _split_request(request: str) -> tuple[str, str, str]:
     return "-", request, ""
 
 
-def read_events(path: str, target: Optional[str] = None, limit: Optional[int] = None) -> list[dict]:
-    """Parse a whole access-log file, skipping malformed lines.
-
-    limit keeps only the last N parsed events, bounding memory on busy logs.
-    """
-    events: list[dict] = []
+# Signature table. Generated from the soc-platform Sigma rule set -- see
+# labctl/generated_signatures.py. Hand-editing this table is
+# no longer the right move: edit the Sigma rule and recompile, so the IPS gets
+# the same change from the same source.
+#
+# The literal fallback keeps the classifier working, with the original
+# hand-written signatures, if the generated module is ever missing.
+try:
+    from labctl.generated_signatures import ATTACK_CLASSES as _ATTACK_CLASSES
+    from labctl.generated_signatures import SCANNER_UAS as _GENERATED_UAS
+    from labctl.generated_signatures import SIGNATURES as _GENERATED_SIGNATURES
+    _SIGNATURES = [(label, patterns) for label, patterns in _GENERATED_SIGNATURES]
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                parsed = parse_line(line, target=target)
-                if parsed:
-                    events.append(parsed)
-    except FileNotFoundError:
-        return []
-    if limit is not None and len(events) > limit:
-        events = events[-limit:]
-    return events
+        # Regex-shaped rules (remote file inclusion, AWS keys). A module
+        # generated before they existed has no such table.
+        from labctl.generated_signatures import REGEX_SIGNATURES as _GENERATED_REGEX
+    except ImportError:
+        _GENERATED_REGEX = []
+    _REGEX_SIGNATURES = [(label, tuple(re.compile(p) for p in patterns))
+                         for label, patterns in _GENERATED_REGEX]
+    _SCANNER_UAS = tuple(_GENERATED_UAS)
+    ATTACK_CLASSES = dict(_ATTACK_CLASSES)
+    SIGNATURES_SOURCE = "generated"
+except ImportError:  # pragma: no cover
+    _SIGNATURES = [
+        ("SQL Injection", ("' or '1'='1", "union select", " or 1=1", "'--",
+                           "waitfor delay", "; drop table")),
+        ("Cross-Site Scripting", ("<script", "javascript:", "onerror=", "onload=", "<svg")),
+        ("Path Traversal", ("../", "..\\", "/etc/passwd", "/etc/shadow",
+                            "\\windows\\system32")),
+        ("Command Injection", (";id", "|id", "$(", "&&whoami", ";cat ")),
+        ("Local/Remote File Include", ("php://", "file://", "=http://", "=https://")),
+    ]
+    _REGEX_SIGNATURES = []
+    _SCANNER_UAS = ("sqlmap", "nikto", "nmap", "nuclei", "dirbuster",
+                    "gobuster", "wpscan", "masscan", "hydra")
+    ATTACK_CLASSES = {}
+    SIGNATURES_SOURCE = "builtin"
 
 
-# Signature table for flagging hostile requests against the lab targets.
-# These are the same attack classes the vulnerable apps exist to teach, so
-# seeing them classified on the dashboard is the point — it shows the range
-# is being exercised. Patterns are matched case-insensitively against the
-# decoded request path + user-agent. Kept small and readable on purpose; the
-# heavy lifting of a real IPS lives in a different project.
-_SIGNATURES: list[tuple[str, tuple[str, ...]]] = [
-    ("SQL Injection", ("' or '1'='1", "union select", " or 1=1", "'--", "waitfor delay", "; drop table")),
-    ("Cross-Site Scripting", ("<script", "javascript:", "onerror=", "onload=", "<svg")),
-    ("Path Traversal", ("../", "..\\", "/etc/passwd", "/etc/shadow", "\\windows\\system32")),
-    ("Command Injection", (";id", "|id", "$(", "&&whoami", ";cat ")),
-    ("Local/Remote File Include", ("php://", "file://", "=http://", "=https://")),
-]
+def _normalize(text: str) -> str:
+    """Return the searchable form of a request string.
 
-# User-agent substrings that identify automated scanners/exploit tools.
-_SCANNER_UAS = ("sqlmap", "nikto", "nmap", "nuclei", "dirbuster", "gobuster", "wpscan", "masscan", "hydra")
+    Percent-decodes **once**, then keeps both the raw and decoded forms so a
+    pattern matches whether or not the client encoded it. This closes the gap
+    found in Week 2: sqlmap sends `1%27%20OR%20%271%27=%271`, which never hit
+    the SQLi table because matching ran against the raw path.
+
+    Decoding once rather than recursively is deliberate. Recursive decoding
+    invents attacks that were never sent -- `%2525` collapses to `%`, and the
+    matcher ends up inspecting a string the client never transmitted.
+    """
+    if not text:
+        return ""
+    try:
+        decoded = _unquote_plus(text)
+    except Exception:  # noqa: BLE001 - malformed encoding must not kill matching
+        return text
+    return text if decoded == text else f"{text}\n{decoded}"
 
 
-def classify(event: dict) -> Optional[str]:
+def classify(event: dict) -> str | None:
     """Return an attack-class label for a request event, or None if benign.
 
     Scanner user-agents are reported even when the path looks benign, because
     an automated scanner hitting the lab is itself the signal worth surfacing.
     """
-    haystack = f"{event.get('path', '')} {event.get('raw_request', '')}".casefold()
+    searchable = _normalize(
+        f"{event.get('path', '')} {event.get('raw_request', '')}"
+    )
+    # An attack can sit in a header as well. The SIEM searches these two, but
+    # its Python collector takes no label from `labctl watch` to mean harmless.
+    # The price: what a browser loads after an attack (stylesheets, images)
+    # names the attacked page as its referer, and counts as an attack too.
+    headers = _normalize(f"{event.get('user_agent', '')}\n{event.get('referer', '')}")
+    haystack = f"{searchable}\n{headers}".casefold()
     for label, needles in _SIGNATURES:
         if any(n in haystack for n in needles):
+            return label
+    # Case-sensitive, as Sigma's `re` is: an AWS key ID is upper case.
+    for label, patterns in _REGEX_SIGNATURES:
+        if any(p.search(searchable) for p in patterns):
             return label
 
     ua = event.get("user_agent", "").casefold()
@@ -150,106 +190,64 @@ def annotate(event: dict) -> dict:
     return event
 
 
-def follow(path: str, target: Optional[str] = None, poll_interval: float = 0.5,
-           from_start: bool = False) -> Iterator[dict]:
+def follow(path: str, target: str | None = None, poll_interval: float = 0.5,
+           from_start: bool = False, emit: bool = False) -> Iterator[dict]:
     """Yield parsed+annotated events as they're appended (like `tail -f`).
 
     Polls rather than using inotify so behaviour matches everywhere labctl
-    already runs (Linux/macOS/Windows). Starts at end-of-file by default so a
-    dashboard that has already backfilled history doesn't replay it; handles
-    the file not existing yet and truncation/rotation (size shrinks -> rewind).
+    already runs (Linux/macOS/Windows). Starts at end-of-file by default so
+    history is not sent again; handles the file not existing yet and
+    truncation/rotation (size shrinks -> rewind).
+
+    `emit=True` also pushes each event to the SIEM. Off by default, so that
+    reading a log has no side effect. `labctl watch` turns it on.
+    Each event then carries `siem_sent`, whether the SIEM took it.
+
+    Only whole lines are consumed. A line caught mid-write used to be parsed
+    as a fragment (and dropped) with the offset moved past it.
     """
     import os
     import time
 
-    position: Optional[int] = None
+    position: int | None = None
+    refused = 0
     while True:
         try:
             size = os.path.getsize(path)
-        except OSError:
+            if position is None:
+                with open(path, "rb"):
+                    pass  # say now if it cannot be read, not when it grows
+                position = 0 if from_start else size
+            if size < position:  # rotated or truncated
+                position = 0
+            chunk = b""
+            if size > position:
+                with open(path, "rb") as f:
+                    f.seek(position)
+                    chunk = f.read(size - position)
+        except FileNotFoundError:
+            position = 0  # whatever appears here next is new from its start
             time.sleep(poll_interval)
             continue
+        except OSError:
+            # Windows refuses a file that is being rotated, for a moment. One
+            # that stays unreadable is the caller's problem to hear about.
+            refused += 1
+            if refused >= 5:
+                raise
+            time.sleep(poll_interval)
+            continue
+        refused = 0
 
-        if position is None:
-            position = 0 if from_start else size
-        if size < position:  # rotated or truncated
-            position = 0
-
-        if size > position:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                f.seek(position)
-                for line in f:
-                    parsed = parse_line(line, target=target)
-                    if parsed:
-                        yield annotate(parsed)
-                position = f.tell()
+        if chunk:
+            consumed = chunk.rfind(b"\n") + 1
+            position += consumed
+            for raw in chunk[:consumed].splitlines():
+                parsed = parse_line(raw.decode("utf-8", errors="replace"),
+                                    target=target)
+                if parsed:
+                    event = annotate(parsed)
+                    if emit:
+                        event["siem_sent"] = siem.emit_request(event, target=target)
+                    yield event
         time.sleep(poll_interval)
-
-
-def aggregate(events: list[dict], timeline_bucket_seconds: int = 60) -> dict:
-    """Reduce request events to the aggregates the dashboard renders.
-
-    Done server-side so the numbers are computed once, in one auditable place,
-    regardless of client.
-    """
-    from datetime import datetime as _dt
-
-    by_status_class: dict[str, int] = {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0, "other": 0}
-    by_attack: dict[str, int] = {}
-    by_target: dict[str, int] = {}
-    source_counts: dict[str, int] = {}
-    path_counts: dict[str, int] = {}
-    attacker_ips: dict[str, int] = {}
-    timeline: dict[str, dict[str, int]] = {}
-    total_bytes = 0
-    attack_total = 0
-
-    for ev in events:
-        status = ev.get("status")
-        bucket_name = f"{status // 100}xx" if isinstance(status, int) and 100 <= status < 600 else "other"
-        by_status_class[bucket_name] = by_status_class.get(bucket_name, 0) + 1
-
-        total_bytes += ev.get("size", 0) or 0
-
-        if ev.get("target"):
-            by_target[ev["target"]] = by_target.get(ev["target"], 0) + 1
-
-        if ev.get("src_ip"):
-            source_counts[ev["src_ip"]] = source_counts.get(ev["src_ip"], 0) + 1
-
-        if ev.get("path"):
-            key = ev["path"].split("?", 1)[0][:80]
-            path_counts[key] = path_counts.get(key, 0) + 1
-
-        attack = ev.get("attack") if "attack" in ev else classify(ev)
-        if attack:
-            attack_total += 1
-            by_attack[attack] = by_attack.get(attack, 0) + 1
-            if ev.get("src_ip"):
-                attacker_ips[ev["src_ip"]] = attacker_ips.get(ev["src_ip"], 0) + 1
-
-        epoch = ev.get("epoch")
-        if epoch:
-            bucket_epoch = int(epoch // timeline_bucket_seconds) * timeline_bucket_seconds
-            bucket_key = _dt.fromtimestamp(bucket_epoch).strftime("%H:%M")
-            b = timeline.setdefault(bucket_key, {"total": 0, "attacks": 0})
-            b["total"] += 1
-            if attack:
-                b["attacks"] += 1
-
-    top_sources = sorted(source_counts.items(), key=lambda kv: kv[1], reverse=True)[:10]
-    top_paths = sorted(path_counts.items(), key=lambda kv: kv[1], reverse=True)[:10]
-    top_attackers = sorted(attacker_ips.items(), key=lambda kv: kv[1], reverse=True)[:10]
-
-    return {
-        "total_requests": len(events),
-        "attack_requests": attack_total,
-        "total_bytes": total_bytes,
-        "by_status_class": by_status_class,
-        "by_attack": by_attack,
-        "by_target": by_target,
-        "top_sources": [{"ip": ip, "requests": n} for ip, n in top_sources],
-        "top_paths": [{"path": p, "requests": n} for p, n in top_paths],
-        "top_attackers": [{"ip": ip, "attacks": n} for ip, n in top_attackers],
-        "timeline": [{"time": k, **v} for k, v in sorted(timeline.items())],
-    }

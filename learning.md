@@ -1,5 +1,8 @@
 # Learning Notes — Home Lab SIEM Dashboard
 
+> **Historical.** The dashboard described here (`dashboard/`, Flask) was removed on
+> 2026-12-23. The SIEM's dashboard shows this traffic now, fed by `labctl watch`.
+
 Working notes on what was added to labctl, how it works, and why it was
 built this way. Every decision here should survive an interview question.
 
@@ -45,7 +48,8 @@ hostile ones, aggregates them, and tails the log live.
 - *A malformed timestamp keeps the event* (epoch=None) instead of discarding
   an otherwise-useful line.
 - *Classification is a small, readable signature table*, matched
-  case-insensitively against path + raw request, covering the attack classes
+  case-insensitively against path, raw request, User-Agent and Referer,
+  covering the attack classes
   the vulnerable apps exist to teach (SQLi, XSS, traversal, command
   injection, LFI/RFI) plus scanner user-agents (sqlmap, Nikto, ...). Scanner
   UAs are flagged even on benign-looking paths, because an automated scanner
