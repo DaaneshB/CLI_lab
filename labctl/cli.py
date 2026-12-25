@@ -414,7 +414,7 @@ def cmd_watch(args: argparse.Namespace, targets: dict[str, Target]) -> int:
 def cmd_attack(args: argparse.Namespace, targets: dict[str, Target]) -> int:
     """Send real attack requests at a running target.
 
-    The point is the IPS, not the target: these cross the loopback interface
+    The point is the IPS, not the target: these reach the target
     as packets, which is the only way anything in this project exercises live
     capture. Before this, `labctl up` started a container that fed the SIEM
     nothing at all.
@@ -454,8 +454,8 @@ def cmd_attack(args: argparse.Namespace, targets: dict[str, Target]) -> int:
     print(f"attacking {host}:{port} ({target.name})")
     print(f"  {args.count} request(s), {args.delay}s apart")
     print("  loopback only -- the host is not configurable")
-    print("  the IPS needs IPS_EXTRA_PORTS to cover this port; "
-          f"for {port} that is IPS_EXTRA_PORTS={port}\n")
+    print("  for the IPS to see it, this must already be running, in IPS/: "
+          f"python tools/watch_lab.py {target.name}\n")
 
     delivered = failed = 0
     first_error: str | None = None
@@ -481,8 +481,7 @@ def cmd_attack(args: argparse.Namespace, targets: dict[str, Target]) -> int:
     print(f"\nsent {delivered} request(s), {failed} failed")
     if delivered and failed == 0:
         print("Every request reached the target. If the IPS still reports 0 "
-              "packets,\nthe capture is the problem, not the traffic -- check "
-              f"IPS_EXTRA_PORTS covers {port}.")
+              "captured,\nthe capture is the problem, not the traffic.")
     if failed and not delivered:
         print(f"Nothing reached {host}:{port}. First error: {first_error}\n"
               f"The container reports as running, so check the published port "

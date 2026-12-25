@@ -38,7 +38,12 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
 
-      # The payload tests check every attack against the IPS's own rules, and
-      # skip when it is not beside this checkout.
+      # The payload tests check every attack against the IPS's own rules and
+      # matcher. Elsewhere they skip without it; here that would hide a gap.
       - run: git clone --depth 1 https://github.com/DaaneshB/IPS ../IPS
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+        working-directory: ../IPS/ipsd
       - run: python -m pytest
+        env:
+          LABCTL_REQUIRE_IPS: "1"
