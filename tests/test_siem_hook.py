@@ -1,262 +1,41 @@
-"""labctl must run identically with no soc_core installed.
+"""Sending to the collector, against real sockets.
 
-The core CLI is deliberately pyyaml-only. This hook is additive and optional,
-and these tests are what keep that true.
+labctl must run the same with no SIEM anywhere; these keep that true.
 """
 from __future__ import annotations
 
 import contextlib
 import json
-import os
 import socket
 import subprocess
 import sys
 import threading
 import time
-import types
 
 import pytest
 
 from labctl import siem, telemetry
 
+LINE = ('198.51.100.23 - - [03/Jul/2026:12:00:05 +0000] '
+        '"GET /s?q=1 union select 1 HTTP/1.1" 500 244 "http://a/" "sqlmap/1.7"')
+EVENT = telemetry.read_event(LINE, target="juice-shop")
+
 
 @pytest.fixture(autouse=True)
-def _clean_hook(monkeypatch):
-    # CI runs the suite with the kill switch set; these tests are about the hook
-    monkeypatch.delenv("LABCTL_SIEM_EMIT", raising=False)
-    monkeypatch.delenv("SOC_INGEST_HOST", raising=False)
-    monkeypatch.delenv("SOC_INGEST_PORT", raising=False)
-    siem.reset()
-    yield
-    siem.reset()
+def _env(monkeypatch):
+    # CI runs the suite with the kill switch set; these tests are about sending
+    for name in ("LABCTL_SIEM_EMIT", "SOC_INGEST_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SOC_INGEST_PORT", str(_free_port()))
+    monkeypatch.setattr(siem, "RETRY_SECONDS", 0.0)
 
 
-def test_env_var_disables_the_hook(monkeypatch):
-    monkeypatch.setenv("LABCTL_SIEM_EMIT", "0")
-    siem.reset()
-    assert siem.enabled() is False
+def _free_port() -> int:
+    with socket.create_server(("127.0.0.1", 0)) as probe:
+        return probe.getsockname()[1]
 
 
-def test_emit_failure_is_swallowed_and_warned_once(monkeypatch, capsys):
-    def boom(**kwargs):
-        raise RuntimeError("database is locked")
-
-    siem.reset()
-    monkeypatch.setattr(siem, "_emit_fn", boom)
-    monkeypatch.setattr(siem, "_next_try", float("inf"))
-    for _ in range(4):
-        siem.emit_request({"src_ip": "192.0.2.1", "method": "GET", "path": "/"})
-    assert capsys.readouterr().out.count("[siem]") == 1
-
-
-def test_hook_passes_the_log_timestamp_not_wall_clock(monkeypatch):
-    """soc_core derives event identity partly from time, so replaying a
-    rotated log must reproduce the same ids and stay idempotent."""
-    captured = {}
-    siem.reset()
-    monkeypatch.setattr(siem, "_emit_fn", lambda **kw: captured.update(kw))
-    monkeypatch.setattr(siem, "_next_try", float("inf"))
-
-    line = ('198.51.100.23 - - [03/Jul/2026:12:00:05 +0000] '
-            '"GET /s?q=1 union select 1 HTTP/1.1" 500 244 "-" "sqlmap/1.7"')
-    event = telemetry.annotate(telemetry.parse_line(line, target="juice-shop"))
-    siem.emit_request(event, target="juice-shop")
-
-    assert captured["time_ms"] == int(event["epoch"] * 1000)
-    assert captured["attack_label"] == telemetry.classify(
-        telemetry.parse_line(line, target="juice-shop")
-    )
-    assert captured["target"] == "juice-shop"
-
-
-def test_annotate_does_not_emit(monkeypatch):
-    """Reading a request must not send it. Only follow(emit=True) does."""
-    calls = []
-    siem.reset()
-    monkeypatch.setattr(siem, "_emit_fn", lambda **kw: calls.append(kw))
-    monkeypatch.setattr(siem, "_next_try", float("inf"))
-
-    line = '192.0.2.1 - - [03/Jul/2026:12:00:00 +0000] "GET / HTTP/1.1" 200 1 "-" "-"'
-    for _ in range(3):
-        telemetry.annotate(telemetry.parse_line(line))
-    assert calls == []
-
-
-def test_follow_emits_exactly_once_per_line(monkeypatch, tmp_path):
-    calls = []
-    siem.reset()
-    monkeypatch.setattr(siem, "_emit_fn", lambda **kw: calls.append(kw))
-    monkeypatch.setattr(siem, "_next_try", float("inf"))
-
-    log = tmp_path / "access.log"
-    log.write_text(
-        '192.0.2.1 - - [03/Jul/2026:12:00:00 +0000] "GET /a HTTP/1.1" 200 1 "-" "-"\n'
-        '192.0.2.2 - - [03/Jul/2026:12:00:01 +0000] "GET /b HTTP/1.1" 200 1 "-" "-"\n'
-    )
-    gen = telemetry.follow(str(log), target="t", from_start=True,
-                           poll_interval=0.01, emit=True)
-    next(gen)
-    next(gen)
-    gen.close()
-    assert len(calls) == 2
-    assert [c["path"] for c in calls] == ["/a", "/b"]
-
-
-def test_follow_does_not_emit_unless_asked(monkeypatch, tmp_path):
-    """Following a log only to read it must not send anything."""
-    calls = []
-    siem.reset()
-    monkeypatch.setattr(siem, "_emit_fn", lambda **kw: calls.append(kw))
-    monkeypatch.setattr(siem, "_next_try", float("inf"))
-    log = tmp_path / "access.log"
-    log.write_text(
-        '192.0.2.1 - - [03/Jul/2026:12:00:00 +0000] "GET /a HTTP/1.1" 200 1 "-" "-"\n')
-    gen = telemetry.follow(str(log), from_start=True, poll_interval=0.01)
-    next(gen)
-    gen.close()
-    assert calls == []
-
-
-def test_follow_waits_for_a_whole_line(tmp_path):
-    """A line caught mid-write was parsed as a fragment and skipped. One that
-    is no log line at all is skipped, and does not stop the ones after it."""
-    import threading
-    import time
-    log = tmp_path / "access.log"
-    line = '192.0.2.1 - - [03/Jul/2026:12:00:00 +0000] "GET /a HTTP/1.1" 200 1 "-" "-"\n'
-    log.write_text("junk\n" + line[:30])
-
-    def finish():
-        time.sleep(0.1)
-        with open(log, "a") as f:
-            f.write(line[30:])
-
-    threading.Thread(target=finish).start()
-    gen = telemetry.follow(str(log), from_start=True, poll_interval=0.02)
-    event = next(gen)
-    gen.close()
-    assert event["path"] == "/a"
-
-
-def test_telemetry_imports_without_soc_core():
-    code = (
-        "from labctl import telemetry, siem;"
-        "assert siem.enabled() is False;"
-        "e = telemetry.parse_line('192.0.2.1 - - [03/Jul/2026:12:00:00 +0000] "
-        "\\\"GET /x HTTP/1.1\\\" 200 1 \\\"-\\\" \\\"-\\\"');"
-        "assert e['path'] == '/x';"
-        "print('OK')"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True, text=True,
-        # The environment is inherited and then overridden, not replaced.
-        # Replacing it with {"PATH": "/usr/bin:/bin", ...} pinned a POSIX
-        # PATH and dropped SYSTEMROOT, so on Windows the subprocess could not
-        # start Python at all. Only the variable under test needs setting.
-        env={**os.environ, "LABCTL_SIEM_EMIT": "0"},
-    )
-    assert result.returncode == 0, result.stderr
-    assert "OK" in result.stdout
-
-
-# --------------------------------------------------------------------------
-# socket transport (Week 4)
-# --------------------------------------------------------------------------
-
-def test_socket_is_preferred_and_carries_the_target(monkeypatch):
-    import json
-    import socket as sk
-    import threading
-
-    server = sk.socket(sk.AF_INET, sk.SOCK_STREAM)
-    server.setsockopt(sk.SOL_SOCKET, sk.SO_REUSEADDR, 1)
-    server.bind(("127.0.0.1", 0))
-    server.listen(1)
-    port = server.getsockname()[1]
-    received: list[dict] = []
-
-    def serve():
-        conn, _ = server.accept()
-        buf = b""
-        try:
-            conn.settimeout(2.0)
-            while len(received) < 2:
-                chunk = conn.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    if line.strip():
-                        received.append(json.loads(line))
-        except Exception:
-            pass
-        finally:
-            conn.close()
-
-    thread = threading.Thread(target=serve, daemon=True)
-    thread.start()
-
-    monkeypatch.delenv("LABCTL_SIEM_EMIT", raising=False)
-    monkeypatch.setenv("SOC_INGEST_PORT", str(port))
-    siem.reset()
-    try:
-        assert siem.transport() == "socket"
-        line = ('198.51.100.23 - - [03/Jul/2026:12:00:05 +0000] '
-                '"GET /s?q=1 union select 1 HTTP/1.1" 500 244 "-" "sqlmap/1.7"')
-        event = telemetry.annotate(telemetry.parse_line(line, target="juice-shop"))
-        siem.emit_request(event, target_name="juice-shop")
-        thread.join(timeout=2)
-    finally:
-        siem.reset()
-        server.close()
-
-    assert received[0]["sensor"] == "labctl"
-    activity = received[1]
-    assert activity["kind"] == "http_activity"
-    assert activity["target"] == "juice-shop"
-    assert (activity["src_ip"], activity["method"], activity["status_code"],
-            activity["response_size"], activity["user_agent"]) == (
-        "198.51.100.23", "GET", 500, 244, "sqlmap/1.7")
-    assert activity["attack_label"] is not None
-    assert activity["time_ms"] == int(event["epoch"] * 1000)
-
-
-def test_legacy_target_keyword_still_works(monkeypatch):
-    """telemetry.follow() calls emit_request(event, target=...). Renaming the
-    parameter without keeping the old name would break the live path silently."""
-    captured: list[dict] = []
-    monkeypatch.delenv("LABCTL_SIEM_EMIT", raising=False)
-    siem.reset()
-
-    class FakeClient:
-        def send(self, message):
-            captured.append(message)
-            return True
-
-        def connected(self):
-            return True
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(siem, "_client", FakeClient())
-    siem.emit_request({"src_ip": "192.0.2.7", "method": "GET", "path": "/",
-                       "epoch": 1_780_000_000.0}, target="juice-shop")
-    assert captured[0]["target"] == "juice-shop"
-    siem.reset()
-
-
-# --------------------------------------------------------------------------
-# a collector that comes, goes, and comes back
-# --------------------------------------------------------------------------
-
-EVENT = {"src_ip": "192.0.2.1", "method": "GET", "path": "/x",
-         "epoch": 1_780_000_000.0}
-
-
-class _Collector:
+class Listener:
     """A listener that keeps what it receives, and can be shut down."""
 
     def __init__(self, port: int = 0):
@@ -307,115 +86,130 @@ class _Collector:
 
 
 @pytest.fixture
-def no_import_hook(monkeypatch):
-    """Socket only, whether or not soc_core happens to be importable here."""
-    monkeypatch.setitem(sys.modules, "soc_core.emit", None)
-    monkeypatch.delenv("LABCTL_SIEM_EMIT", raising=False)
-    monkeypatch.delenv("SOC_INGEST_HOST", raising=False)
+def listener(monkeypatch):
+    server = Listener()
+    monkeypatch.setenv("SOC_INGEST_PORT", str(server.port))
+    yield server
+    server.close()
 
 
-def _free_port() -> int:
-    with socket.create_server(("127.0.0.1", 0)) as probe:
-        return probe.getsockname()[1]
+def event(path: str) -> dict:
+    return {**EVENT, "path": path}
 
 
-def test_a_collector_started_late_is_found(monkeypatch, no_import_hook):
-    """The first failure used to be remembered for the life of the process."""
-    port = _free_port()
-    monkeypatch.setenv("SOC_INGEST_PORT", str(port))
-    monkeypatch.setattr(siem, "RETRY_SECONDS", 0.0)
-    assert siem.emit_request(EVENT) is False
-    assert siem.transport() == "none"
-
-    collector = _Collector(port)
-    try:
-        assert all(siem.emit_request({**EVENT, "path": f"/{i}"}) for i in range(5))
-        assert collector.paths(5) == ["/0", "/1", "/2", "/3", "/4"]
-        assert siem.transport() == "socket"
-    finally:
-        collector.close()
+def test_what_the_collector_receives(listener):
+    """The whole message. The time is the log's own, not the clock's: the SIEM
+    derives identity from it, so a replay must not count twice."""
+    assert siem.Collector().send(EVENT) is True
+    listener.paths(1)
+    assert listener.lines == [
+        {"kind": "hello", "protocol": 1, "sensor": "labctl"},
+        {"kind": "http_activity", "src_ip": "198.51.100.23", "method": "GET",
+         "path": "/s?q=1 union select 1", "status_code": 500, "response_size": 244,
+         "user_agent": "sqlmap/1.7", "referrer": "http://a/", "target": "juice-shop",
+         "attack_label": "SQL Injection Attempt", "time_ms": 1783080005000}]
 
 
-def test_a_missing_collector_is_not_retried_on_every_event(monkeypatch, no_import_hook):
-    attempts = []
-
-    class Refusing(siem._SocketClient):
-        def connect(self):
-            attempts.append(1)
-            return False
-
-    monkeypatch.setattr(siem, "_SocketClient", Refusing)
-    monkeypatch.setattr(siem, "RETRY_SECONDS", 60.0)
-    for _ in range(50):
-        assert siem.emit_request(EVENT) is False
-    assert len(attempts) == 1
+def test_an_event_without_a_time_says_so(listener):
+    assert siem.Collector().send({**EVENT, "epoch": None})
+    listener.paths(1)
+    assert listener.lines[1]["time_ms"] is None
 
 
-def test_an_event_after_a_dropped_connection_is_not_lost(monkeypatch, no_import_hook):
-    """The first write after the collector closes succeeds and goes nowhere."""
-    monkeypatch.setattr(siem, "RETRY_SECONDS", 0.0)
-    collector = _Collector()
-    monkeypatch.setenv("SOC_INGEST_PORT", str(collector.port))
-    try:
-        assert siem.emit_request({**EVENT, "path": "/before"})
-        assert collector.paths(1) == ["/before"]
-        collector.drop_connections()
-        time.sleep(0.1)
-        assert siem.emit_request({**EVENT, "path": "/after"})
-        assert collector.paths(2) == ["/before", "/after"]
-    finally:
-        collector.close()
-
-
-@pytest.fixture
-def import_hook(monkeypatch):
-    """A soc_core that is importable here. Yields what was written to it."""
-    written: list[dict] = []
-    hook = types.ModuleType("soc_core.emit")
-    hook.emit_http_activity = lambda **kw: written.append(kw)
-    monkeypatch.setitem(sys.modules, "soc_core", types.ModuleType("soc_core"))
-    monkeypatch.setitem(sys.modules, "soc_core.emit", hook)
-    monkeypatch.setattr(siem, "RETRY_SECONDS", 0.0)
-    return written
+def test_the_off_switch_opens_no_connection(listener, monkeypatch):
+    monkeypatch.setenv("LABCTL_SIEM_EMIT", "0")
+    collector = siem.Collector()
+    assert collector.send(EVENT) is False
+    assert "turned off" in collector.status()
+    time.sleep(0.05)
+    assert listener.lines == []
 
 
 @pytest.mark.parametrize("port", ["not-a-port", "0", "70000"])
-def test_a_bad_port_setting_sends_nothing_anywhere(monkeypatch, import_hook, port):
+def test_a_bad_port_setting_is_named(monkeypatch, port):
     monkeypatch.setenv("SOC_INGEST_PORT", port)
-    assert siem.emit_request(EVENT) is False
-    assert import_hook == []
+    collector = siem.Collector()
+    assert collector.send(EVENT) is False
+    assert "SOC_INGEST_PORT is not a port number" in collector.status()
 
 
 @pytest.mark.parametrize("host", ["bad..host", ".x", "a" * 70])
-def test_a_host_name_that_cannot_exist_does_not_raise(monkeypatch, no_import_hook, host):
+def test_a_host_name_that_cannot_exist_does_not_raise(monkeypatch, host):
     monkeypatch.setenv("SOC_INGEST_HOST", host)
-    assert siem.emit_request(EVENT) is False
+    assert siem.Collector().send(EVENT) is False
 
 
-def test_a_broken_soc_core_does_not_raise(monkeypatch):
-    class Broken:
-        def __getattr__(self, name):
-            raise RuntimeError("half installed")
+def test_a_collector_started_late_is_found(monkeypatch):
+    port = _free_port()
+    monkeypatch.setenv("SOC_INGEST_PORT", str(port))
+    collector = siem.Collector()
+    assert collector.send(EVENT) is False
+    assert "no collector answers" in collector.status()
 
-    monkeypatch.setitem(sys.modules, "soc_core", types.ModuleType("soc_core"))
-    monkeypatch.setitem(sys.modules, "soc_core.emit", Broken())
-    monkeypatch.setenv("SOC_INGEST_PORT", str(_free_port()))
-    assert siem.emit_request(EVENT) is False
-
-
-def test_disabled_and_unreachable_are_different_answers(monkeypatch, no_import_hook):
-    monkeypatch.setenv("SOC_INGEST_PORT", str(_free_port()))
-    assert siem.enabled() is False
-    assert siem.disabled() is False
-    monkeypatch.setenv("LABCTL_SIEM_EMIT", "0")
-    assert siem.enabled() is False
-    assert siem.disabled() is True
+    server = Listener(port)
+    try:
+        assert all(collector.send(event(f"/{i}")) for i in range(5))
+        assert server.paths(5) == ["/0", "/1", "/2", "/3", "/4"]
+        assert collector.status() == f"connected to 127.0.0.1:{port}"
+    finally:
+        server.close()
 
 
-def test_a_collector_that_accepts_and_refuses_is_not_a_delivery(
-        monkeypatch, import_hook):
-    """What the real one does when its client slots are full. Nor may the
-    events go to a private database: there is a collector, it is busy."""
+def test_a_missing_collector_is_not_retried_on_every_event(monkeypatch):
+    attempts = []
+
+    def refuse(*args, **kwargs):
+        attempts.append(1)
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(siem.socket, "create_connection", refuse)
+    monkeypatch.setattr(siem, "RETRY_SECONDS", 60.0)
+    collector = siem.Collector()
+    assert not any(collector.send(EVENT) for _ in range(50))
+    assert len(attempts) == 1
+
+
+def test_an_event_after_a_dropped_connection_is_not_lost(listener):
+    """The first write after the collector closes succeeds and goes nowhere."""
+    collector = siem.Collector()
+    assert collector.send(event("/before"))
+    assert listener.paths(1) == ["/before"]
+    listener.drop_connections()
+    time.sleep(0.1)
+    assert collector.send(event("/after"))
+    assert listener.paths(2) == ["/before", "/after"]
+
+
+def test_an_event_whose_write_fails_is_sent_again(listener, monkeypatch):
+    """At once, whatever the retry gap: a slow collector must not cost the
+    events of a whole second."""
+    monkeypatch.setattr(siem, "RETRY_SECONDS", 60.0)
+    collector = siem.Collector()
+    assert collector.connected()
+    write, failures = collector._write, [TimeoutError]
+
+    def flaky(message):
+        if message["kind"] == "http_activity" and failures:
+            raise failures.pop()
+        write(message)
+
+    collector._write = flaky
+    assert collector.send(event("/again")) is True
+    assert listener.paths(1) == ["/again"]
+
+
+def test_a_flapping_collector_is_not_reconnected_for_every_event(listener, monkeypatch):
+    monkeypatch.setattr(siem, "RETRY_SECONDS", 60.0)
+    collector = siem.Collector()
+    assert collector.send(EVENT)
+    listener.paths(1)
+    listener.drop_connections()
+    time.sleep(0.1)
+    assert not any(collector.send(EVENT) for _ in range(5))
+
+
+def test_a_collector_that_accepts_and_refuses_is_not_a_delivery(monkeypatch):
+    """What the real one does when its client slots are full."""
     server = socket.create_server(("127.0.0.1", 0))
 
     def refuse():
@@ -432,52 +226,21 @@ def test_a_collector_that_accepts_and_refuses_is_not_a_delivery(
     monkeypatch.setenv("SOC_INGEST_PORT", str(server.getsockname()[1]))
     # Long, so a slow machine cannot fail this; the close ends the wait early.
     monkeypatch.setattr(siem, "SETTLE_SECONDS", 5.0)
+    collector = siem.Collector()
     try:
-        assert not any(siem.emit_request(EVENT) for _ in range(5))
-        assert import_hook == []
+        assert not any(collector.send(EVENT) for _ in range(5))
     finally:
         with contextlib.suppress(OSError):
             server.shutdown(socket.SHUT_RDWR)
         server.close()
 
 
-def test_a_flapping_collector_is_not_reconnected_for_every_event(
-        monkeypatch, no_import_hook):
-    collector = _Collector()
-    monkeypatch.setenv("SOC_INGEST_PORT", str(collector.port))
-    monkeypatch.setattr(siem, "RETRY_SECONDS", 60.0)
-    try:
-        assert siem.emit_request(EVENT)
-        collector.paths(1)
-        collector.drop_connections()
-        time.sleep(0.1)
-        assert not any(siem.emit_request(EVENT) for _ in range(5))
-    finally:
-        collector.close()
-
-
-def test_a_lost_collector_is_not_replaced_by_a_private_database(monkeypatch, import_hook):
-    """With soc_core importable, losing the socket used to switch to the import
-    hook, which writes ./soc_events.db, while `watch` went on saying "sent"."""
-    collector = _Collector()
-    monkeypatch.setenv("SOC_INGEST_PORT", str(collector.port))
-    assert siem.emit_request(EVENT) is True
-    assert collector.paths(1) == ["/x"]
-    collector.close()
-    time.sleep(0.1)
-    assert siem.emit_request(EVENT) is False
-    assert import_hook == []
-
-    siem.reset()   # a process that never had a collector still gets the hook
-    assert siem.emit_request(EVENT) is True
-    assert len(import_hook) == 1
-
-
-def test_follow_reports_whether_the_siem_took_each_event(monkeypatch, tmp_path):
-    answers = iter([True, False])
-    monkeypatch.setattr(siem, "emit_request", lambda event, target=None: next(answers))
-    log = tmp_path / "access.log"
-    log.write_text('192.0.2.1 - - [03/Jul/2026:12:00:00 +0000] "GET /a HTTP/1.1" 200 1 "-" "-"\n' * 2)
-    gen = telemetry.follow(str(log), from_start=True, poll_interval=0.01, emit=True)
-    assert [next(gen)["siem_sent"], next(gen)["siem_sent"]] == [True, False]
-    gen.close()
+def test_labctl_never_imports_the_siem(monkeypatch, tmp_path):
+    """With a soc_core that is there to be found, and nothing listening."""
+    (tmp_path / "soc_core.py").write_text("raise SystemExit('imported')")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    code = ("import sys; from labctl import cli, siem;"
+            "assert siem.Collector().connected() is False;"
+            "assert 'soc_core' not in sys.modules; print('OK')")
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert (result.returncode, result.stdout.strip()) == (0, "OK"), result.stderr

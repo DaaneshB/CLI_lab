@@ -1,27 +1,21 @@
 """Generate realistic access-log traffic for the labctl targets.
 
-`labctl watch` sends an access log to the SIEM as it grows. This simulator
-writes one, in the combined format (benign browsing plus attacks against the
-lab apps), so the SIEM can be shown live anywhere, without Docker and
-without anyone attacking anything.
-
-It mirrors labctl's existing "offline fallback" philosophy: no Docker, no
-containers, no real network — just the same log format a real target would
-produce, run through the same telemetry parser `watch` uses. Nothing
-is faked downstream: a test pins that every attack line this simulator emits
-is actually flagged by telemetry.classify().
-
-Source IPs come from RFC 5737 documentation ranges so simulated logs can
-never be mistaken for, or collide with, real hosts.
+Writes the access log `labctl watch` follows: ordinary browsing plus attacks,
+in the combined format, so the SIEM can be shown live with no Docker and no
+attacker. Source addresses are from the RFC 5737 documentation ranges.
 """
 from __future__ import annotations
 
+import argparse
 import os
 import random
 import sys
+import time
 
 # Allow `python tools/lab_traffic_simulator.py` from the repo root.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from labctl.telemetry import default_log_path  # noqa: E402
 
 # Benign browsing paths for the two bundled targets.
 BENIGN_PATHS = [
@@ -53,13 +47,9 @@ SCANNER_REQUESTS = [
     ("GET /", "Nmap Scripting Engine"),
 ]
 
-TARGETS = ["juice-shop", "dvwa"]
 ATTACKER_POOL = ["203.0.113.7", "198.51.100.23", "192.0.2.99"]
 STATUS_BENIGN = [200, 200, 200, 302, 304, 404]
 STATUS_ATTACK = [200, 403, 404, 500]
-
-_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
-           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
 def random_ip(rng: random.Random) -> str:
@@ -68,25 +58,7 @@ def random_ip(rng: random.Random) -> str:
 
 
 def _apache_timestamp(epoch: float) -> str:
-    """Combined-log-format timestamp, in UTC, labelled +0000.
-
-    `gmtime`, not `localtime`. This used to split the fields with
-    `time.localtime()` and then label them `+0000`, with a comment claiming
-    that made the format timezone-independent -- which was exactly backwards:
-    it was the one thing that made the output depend on the writer's
-    timezone, and be wrong anywhere but UTC.
-
-    Every line claimed a UTC time that was really local, so on a machine at
-    UTC-8 each event landed in the store eight hours in the past, and
-    `soc-ingest health` reported a sensor that was receiving traffic as
-    "stale". Nothing errored; the timestamps were simply wrong. Found by
-    running the whole stack and noticing a live sensor described as silent
-    for eight hours.
-    """
-    import time
-    ut = time.gmtime(epoch)
-    return (f"{ut.tm_mday:02d}/{_MONTHS[ut.tm_mon - 1]}/{ut.tm_year}:"
-            f"{ut.tm_hour:02d}:{ut.tm_min:02d}:{ut.tm_sec:02d} +0000")
+    return time.strftime("%d/%b/%Y:%H:%M:%S +0000", time.gmtime(epoch))
 
 
 class LabTrafficSimulator:
@@ -98,10 +70,9 @@ class LabTrafficSimulator:
         self.attack_ratio = attack_ratio
         self.rng = random.Random(seed)
 
-    def next_line(self, epoch: float) -> tuple[str, str, bool]:
-        """Return (log_line, target, is_attack) for one simulated request."""
+    def next_line(self, epoch: float) -> tuple[str, bool]:
+        """Return (log_line, is_attack) for one simulated request."""
         rng = self.rng
-        target = rng.choice(TARGETS)
 
         if rng.random() < self.attack_ratio:
             if rng.random() < 0.25:
@@ -118,31 +89,13 @@ class LabTrafficSimulator:
             status = rng.choice(STATUS_BENIGN)
             is_attack = False
 
-        if " " in request and not request.endswith("HTTP/1.1"):
-            request = f"{request} HTTP/1.1"
         size = rng.choice([0, 90, 512, 1024, 4096]) if status != 304 else 0
         line = (f'{src_ip} - - [{_apache_timestamp(epoch)}] '
-                f'"{request}" {status} {size} "-" "{ua}"')
-        return line, target, is_attack
-
-
-def default_log_path() -> str:
-    """Where the simulator writes and `labctl watch` reads by default.
-
-    Honours LABCTL_ACCESS_LOG so operators can point both halves at one path.
-    Falls back to labctl/data/lab-access.log inside the package, alongside the
-    catalog.
-    """
-    override = os.environ.get("LABCTL_ACCESS_LOG")
-    if override:
-        return override
-    here = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(os.path.dirname(here), "labctl", "data", "lab-access.log")
+                f'"{request} HTTP/1.1" {status} {size} "-" "{ua}"')
+        return line, is_attack
 
 
 def parse_args(argv: list[str] | None = None):
-    import argparse
-
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--rate", type=float, default=4.0, help="requests per second (default 4)")
     parser.add_argument("--duration", type=float, default=0, help="seconds to run; 0 = until Ctrl+C")
@@ -153,8 +106,6 @@ def parse_args(argv: list[str] | None = None):
 
 
 def main(argv: list[str] | None = None) -> int:
-    import time
-
     args = parse_args(argv)
     log_path = args.log_file or default_log_path()
     os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
@@ -171,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
             while True:
                 if args.duration and time.time() - start >= args.duration:
                     break
-                line, _target, is_attack = sim.next_line(time.time())
+                line, is_attack = sim.next_line(time.time())
                 # Line-buffered append + flush so `labctl watch` sees each
                 # request the instant it's generated, like a live server would.
                 fh.write(line + "\n")

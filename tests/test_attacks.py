@@ -2,7 +2,7 @@
 
 The one that earns its keep is
 `test_every_payload_trips_its_signature_in_the_real_ips_matcher`: it drives
-each payload's wire bytes through the IPS's own PatternMatcher, loaded from
+each payload's wire bytes through the IPS's own matcher, `ipsd match`, built in
 the sibling checkout. Everything else here could pass while the feature
 quietly detected nothing.
 """
@@ -10,16 +10,42 @@ quietly detected nothing.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
-import sys
+import socket
+import subprocess
+import threading
 
 import pytest
 
 from labctl import attacks
 from labctl.catalog import Target
+from labctl.docker_backend import Docker
+from tests.fake_docker import FakeDocker, container, published
 
 IPS_ROOT = pathlib.Path(__file__).resolve().parents[2] / "IPS"
 RULES_PATH = IPS_ROOT / "Configurations" / "rules.json"
+IPSD = pathlib.Path(os.environ.get("IPSD_BIN") or IPS_ROOT / "ipsd" / "target" / "release"
+                    / ("ipsd.exe" if os.name == "nt" else "ipsd"))
+
+
+@pytest.fixture(scope="module")
+def fired() -> dict[str, list[dict]]:
+    """What the IPS says about each payload: its label -> the rules that fire,
+    the one that names the alert first."""
+    if not IPSD.exists():
+        missing = f"{IPSD} is not built (cargo build --release, in IPS/ipsd)"
+        if os.environ.get("LABCTL_REQUIRE_IPS"):
+            pytest.fail(missing)
+        pytest.skip(missing)
+    asked = "".join(json.dumps({"payload": p.wire(), "port": 80}) + "\n" for p in attacks.PAYLOADS)
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("IPS_", "SOC_"))}
+    answer = subprocess.run([str(IPSD), "match", "--rules", str(RULES_PATH)], input=asked,
+                            env=clean, capture_output=True, text=True, encoding="utf-8")
+    assert answer.returncode == 0, answer.stderr
+    found = [json.loads(line) for line in answer.stdout.splitlines()]
+    assert len(found) == len(attacks.PAYLOADS)
+    return {p.label: rules for p, rules in zip(attacks.PAYLOADS, found, strict=True)}
 
 
 def _target(ports=None) -> Target:
@@ -27,11 +53,8 @@ def _target(ports=None) -> Target:
                   ports=ports if ports is not None else {3000: 3000})
 
 
-@pytest.fixture(autouse=True)
-def _published_as_the_catalog_says(monkeypatch):
-    """No docker here: answer as if each target runs where its entry says."""
-    monkeypatch.setattr(attacks, "published_bindings", lambda target: {
-        f"{c}/tcp": [f"127.0.0.1:{h}"] for c, h in target.ports.items()})
+def _docker(ports=None) -> Docker:
+    return Docker(FakeDocker(containers=[container(ports=ports)]))
 
 
 # --- the payload set actually matches signatures --------------------------
@@ -58,18 +81,10 @@ def test_every_payload_pattern_is_a_real_signature():
 
 
 def test_every_payload_puts_its_pattern_on_the_wire():
-    """The substance of the whole feature.
-
-    The matcher compares casefolded substrings against raw packet bytes and
-    does NOT URL-decode. An earlier version of this set ran payloads through
-    `urlencode`, so "' OR 1=1--" went out as "%27+OR+1%3D1--" and matched
-    nothing at all -- real traffic, real capture, zero detections.
-    """
+    """The matcher compares casefolded text and does not URL-decode, so an
+    encoded payload is real traffic, really captured, and never detected."""
     for payload in attacks.PAYLOADS:
-        wire = payload.wire().casefold()
-        assert payload.expects_pattern.casefold() in wire, (
-            f"{payload.label}: {payload.expects_pattern!r} is absent from the "
-            f"bytes this payload sends:\n{payload.wire()!r}")
+        assert payload.expects_pattern.casefold() in payload.wire().casefold(), payload.label
 
 
 def test_no_payload_puts_a_space_in_the_request_line():
@@ -82,156 +97,153 @@ def test_no_payload_puts_a_space_in_the_request_line():
             f"put this payload in a body instead")
 
 
-@pytest.mark.skipif(not RULES_PATH.exists(),
-                    reason="IPS checkout not beside this one")
-def test_every_payload_trips_its_signature_in_the_real_ips_matcher():
+def test_every_payload_trips_its_signature_in_the_real_ips_matcher(fired):
     """End to end against the IPS's own matcher, not a reimplementation.
 
     A local copy of the matching rule would pass happily while the real one
     disagreed -- which is the failure this whole exercise keeps producing.
     """
-    sys.path.insert(0, str(IPS_ROOT))
-    try:
-        from Handling.matcher import PatternMatcher
-    except ImportError:  # pragma: no cover - depends on the sibling checkout
-        pytest.skip("IPS package not importable")
-    finally:
-        sys.path.pop(0)
-
-    rules = json.loads(RULES_PATH.read_text(encoding="utf-8"))
-    matcher = PatternMatcher(rules)
-
-    for payload in attacks.PAYLOADS:
-        rule, _ = matcher.find_matches(payload.wire(), 80)
-        assert rule is not None, f"{payload.label}: no signature matched"
+    for label, rules in fired.items():
+        assert rules, f"{label}: no signature matched"
 
 
-# --- safety ---------------------------------------------------------------
-
-def test_the_endpoint_is_always_loopback():
-    host, port = attacks.resolve_endpoint(_target())
-    assert host == "127.0.0.1"
-    assert port == 3000
-
+# --- where it goes ---------------------------------------------------------
 
 def test_a_target_with_no_ports_is_refused():
-    with pytest.raises(ValueError, match="publishes no ports"):
-        attacks.resolve_endpoint(_target(ports={}))
+    with pytest.raises(attacks.AttackError, match="no port"):
+        attacks.run(_docker(), _target(ports={}))
 
 
-def test_the_port_is_the_one_docker_reports_not_the_catalog(monkeypatch):
+def test_the_port_is_the_one_docker_reports_not_the_catalog():
     """The catalog can be edited while the container runs. Its new port may be
-    another service on this machine, and that is where the attacks went."""
-    monkeypatch.setattr(attacks, "published_bindings",
-                        lambda target: {"80/tcp": ["127.0.0.1:8080"]})
-    assert attacks.resolve_endpoint(_target(ports={80: 9999})) == ("127.0.0.1", 8080)
+    another service on this machine."""
+    port, _ = attacks.run(_docker(published("127.0.0.1:8080", port="80/tcp")),
+                          _target(ports={80: 9999}))
+    assert port == 8080
 
 
-@pytest.mark.parametrize("bindings", [
-    {},                                  # nothing published
-    {"443/tcp": ["127.0.0.1:8443"]},     # a port the catalog does not name
-    {"80/tcp": ["192.0.2.10:8080"]},     # not reachable through loopback
+def test_a_target_an_old_labctl_left_on_every_interface_is_reached_by_loopback():
+    assert attacks.run(_docker(published("0.0.0.0:8080", port="80/tcp")),
+                       _target(ports={80: 1}))[0] == 8080
+
+
+def test_the_limits_are_low():
+    """So that a mistyped option is not a flood."""
+    assert attacks.MAX_COUNT <= 2000 and attacks.MIN_DELAY_SECONDS >= 0.02
+
+
+def test_the_first_catalog_port_wins():
+    ports = {**published("127.0.0.1:81", port="443/tcp"),
+             **published("127.0.0.1:82", port="80/tcp")}
+    assert attacks.run(_docker(ports), _target(ports={80: 1, 443: 2}))[0] == 82
+
+
+@pytest.mark.parametrize("ports", [
+    {},                                          # nothing published
+    published("127.0.0.1:8443", port="443/tcp"),   # a port the catalog does not name
+    published("192.0.2.10:8080", port="80/tcp"),   # not reachable through loopback
 ])
-def test_no_loopback_binding_means_no_attack(monkeypatch, bindings):
-    monkeypatch.setattr(attacks, "published_bindings", lambda target: bindings)
-    with pytest.raises(ValueError, match="no port"):
-        attacks.resolve_endpoint(_target(ports={80: 8080}))
+def test_no_loopback_binding_means_no_attack(ports):
+    with pytest.raises(attacks.AttackError, match="no port"):
+        attacks.run(_docker(ports), _target(ports={80: 8080}))
 
 
 def test_there_is_no_way_to_set_the_host():
-    """The safety property worth pinning: an attack generator that can be
-    aimed is a port scanner. If anyone adds a host parameter, this fails."""
+    """An attack generator that can be aimed is a scanner. If anyone adds a
+    host parameter, this fails."""
     import inspect
-    signature = inspect.signature(attacks.resolve_endpoint)
-    assert list(signature.parameters) == ["target"]
-    assert "host" not in inspect.signature(attacks.run).parameters
+    assert attacks.LOOPBACK == "127.0.0.1"
+    assert list(inspect.signature(attacks.run).parameters) == [
+        "docker", "target", "count", "delay"]
+    assert list(inspect.signature(attacks.send_one).parameters) == ["port", "payload"]
 
 
-# --- run loop -------------------------------------------------------------
+# --- sending ---------------------------------------------------------------
 
-class _FakeResponse:
-    status = 200
+@pytest.fixture
+def server():
+    """A server on loopback that answers 404. Yields its port and what it got."""
+    received: list[bytes] = []
+    listener = socket.create_server(("127.0.0.1", 0))
 
-    def read(self):
-        return b""
+    def serve():
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            with conn:
+                received.append(conn.recv(65536))   # one read: one packet, or it is short
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno")
+
+    threading.Thread(target=serve, daemon=True).start()
+    yield listener.getsockname()[1], received
+    listener.close()
 
 
-class _FakeConn:
-    def __init__(self, *args, **kwargs):
-        self.sent = []
-
-    def request(self, method, path, body=None, headers=None):
-        self.sent.append((method, path, body))
-
-    def getresponse(self):
-        return _FakeResponse()
-
-    def close(self):
-        pass
+def test_what_is_sent_is_what_the_tests_inspect(server):
+    """Every payload, through a real socket. A 404 counts as delivered: the
+    IPS inspects packets, not answers."""
+    port, received = server
+    results = [attacks.send_one(port, payload) for payload in attacks.PAYLOADS]
+    assert [(r.status, r.delivered, r.error) for r in results] == [(404, True, None)] * len(results)
+    assert received == [p.wire().encode() for p in attacks.PAYLOADS]
 
 
-def test_run_cycles_the_payload_set():
-    sent = []
-
-    def opener(*args, **kwargs):
-        assert args == ("127.0.0.1", 3000)
-        conn = _FakeConn()
-        sent.append(conn)
-        return conn
-
-    results = list(attacks.run(_target(), count=len(attacks.PAYLOADS) + 2,
-                               delay=0, opener=opener, sleeper=lambda s: None))
-    assert len(results) == len(attacks.PAYLOADS) + 2
-    assert all(r.delivered for r in results)
-    assert results[0].payload.label == results[len(attacks.PAYLOADS)].payload.label
-    for conn, result in zip(sent, results, strict=True):
-        payload = result.payload
-        assert conn.sent == [(payload.method, payload.path, payload.body)]
+def test_every_request_is_valid_http():
+    """Read back by a parser that did not write it."""
+    import http.client
+    import io
+    for payload in attacks.PAYLOADS:
+        line, _, rest = payload.wire().encode().partition(b"\r\n")
+        assert line.decode().split(" ") == [payload.method, payload.path, "HTTP/1.1"]
+        stream = io.BytesIO(rest)
+        headers = http.client.parse_headers(stream)
+        assert headers["Host"]
+        assert stream.read(int(headers["Content-Length"] or 0)).decode() == (payload.body or "")
+        assert stream.read() == b""
 
 
 def test_a_connection_failure_is_reported_not_raised():
-    """A container that dies halfway should produce a partial report, not a
-    traceback and no summary."""
-    def opener(*args, **kwargs):
-        raise ConnectionRefusedError("nothing listening")
-
-    results = list(attacks.run(_target(), count=3, delay=0, opener=opener,
-                               sleeper=lambda s: None))
-    assert len(results) == 3
-    assert not any(r.delivered for r in results)
-    assert "ConnectionRefusedError" in results[0].error
+    with socket.create_server(("127.0.0.1", 0)) as probe:
+        port = probe.getsockname()[1]
+    attempt = attacks.send_one(port, attacks.PAYLOADS[0])
+    assert not attempt.delivered
+    assert "Error" in attempt.error
 
 
-def test_any_http_status_counts_as_delivered():
-    """The IPS inspects packets, not responses. A 404 still crossed the wire,
-    and calling it a failure sends someone hunting a capture problem that
-    does not exist."""
-    attempt = attacks.Attempt(attacks.PAYLOADS[0], 404)
-    assert attempt.delivered
+@pytest.mark.parametrize("answer", [b"", b"nonsense\r\n\r\n"])
+def test_a_server_that_talks_nonsense_is_reported_not_raised(answer):
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        def serve():
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(65536)
+                conn.sendall(answer)
+
+        threading.Thread(target=serve, daemon=True).start()
+        attempt = attacks.send_one(listener.getsockname()[1], attacks.PAYLOADS[0])
+    assert attempt.error
+
+
+def test_run_cycles_the_payload_set_and_never_floods(monkeypatch):
+    monkeypatch.setattr(attacks, "send_one", lambda port, p: attacks.Attempt(p, 200))
+    slept = []
+    monkeypatch.setattr("time.sleep", slept.append)
+    size = len(attacks.PAYLOADS)
+    port, attempts = attacks.run(_docker(), _target(), count=size + 2, delay=0)
+    assert port == 3000
+    assert [a.payload for a in attempts] == [*attacks.PAYLOADS, *attacks.PAYLOADS[:2]]
+    assert slept == [attacks.MIN_DELAY_SECONDS] * (size + 1)
 
 
 @pytest.mark.parametrize("count", [0, -1, attacks.MAX_COUNT + 1])
 def test_an_out_of_range_count_is_refused(count):
-    with pytest.raises(ValueError):
-        list(attacks.run(_target(), count=count, delay=0,
-                         sleeper=lambda s: None))
+    with pytest.raises(attacks.AttackError):
+        attacks.run(_docker(), _target(), count=count)
 
 
-def test_the_delay_has_a_floor():
-    """A mistyped --delay 0 should not turn this into a flood against a
-    container that is also being inspected packet by packet."""
-    slept = []
-    def opener(*args, **kwargs):
-        return _FakeConn()
-
-    list(attacks.run(_target(), count=3, delay=0.0, opener=opener,
-                     sleeper=slept.append))
-    assert all(s >= attacks.MIN_DELAY_SECONDS for s in slept)
-
-
-@pytest.mark.skipif(not RULES_PATH.exists(),
-                    reason="IPS checkout not beside this one")
-def test_the_rule_that_fires_need_not_be_the_one_written_for():
+def test_the_rule_that_fires_need_not_be_the_one_written_for(fired):
     """Documents a real property rather than asserting a wrong one.
 
     Aho-Corasick returns the pattern that ends earliest in the payload, so a
@@ -239,18 +251,8 @@ def test_the_rule_that_fires_need_not_be_the_one_written_for():
     reporting says which *pattern* a payload carries, not which rule will
     win, because the latter would be wrong for roughly half the set.
     """
-    sys.path.insert(0, str(IPS_ROOT))
-    try:
-        from Handling.matcher import PatternMatcher
-    except ImportError:  # pragma: no cover
-        pytest.skip("IPS package not importable")
-    finally:
-        sys.path.pop(0)
-
-    matcher = PatternMatcher(json.loads(RULES_PATH.read_text(encoding="utf-8")))
     payload = next(p for p in attacks.PAYLOADS if p.label == "secret-id-rsa")
-    rule, _ = matcher.find_matches(payload.wire(), 80)
-    assert rule is not None
-    assert rule["name"] != payload.expects_rule, (
+    assert fired[payload.label]
+    assert fired[payload.label][0]["name"] != payload.expects_rule, (
         "if this now matches, the earliest-ending-pattern behaviour changed "
         "and the reporting can be made more specific")

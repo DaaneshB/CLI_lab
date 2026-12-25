@@ -1,13 +1,8 @@
-"""Thin wrapper around the `docker` CLI.
+"""What labctl asks docker, and what the answers mean.
 
-Deliberately shells out to the `docker` binary via subprocess rather than
-depending on the `docker` Python SDK. That keeps labctl dependency-free
-(stdlib + pyyaml only) and means it behaves exactly like typing the
-commands yourself would -- easy to debug by hand if something goes wrong.
-
-Every function that calls docker takes an explicit `runner` callable (defaulting to
-subprocess.run) so tests can substitute a fake runner and exercise the
-command-building logic without needing a real Docker daemon.
+It runs the `docker` program rather than using docker's Python SDK, so labctl
+needs nothing but pyyaml and does what you could type yourself. Tests give
+`Docker` a runner of their own in place of the program.
 """
 
 from __future__ import annotations
@@ -15,41 +10,34 @@ from __future__ import annotations
 import ipaddress
 import json
 import secrets
+import socket
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-from labctl.catalog import Target
-
-Runner = Callable[..., "subprocess.CompletedProcess[str]"]
-
-#: Every container labctl starts has this in front of its name, and so has the
-#: network made for it.
-PREFIX = "labctl-"
+from labctl import LabctlError
+from labctl.catalog import PREFIX, Target
 
 #: On every network labctl makes, so that leftovers can be told from others.
 NETWORK_LABEL = "labctl.target"
+#: On every container, with a value of its own for each `start`.
+RUN_LABEL = "labctl.run"
 MASQUERADE = "com.docker.network.bridge.enable_ip_masquerade"
 DEFAULT_GATEWAY = "DefaultGatewayIPv4"
 
-#: The upstream resolver a target is given: itself, where nothing listens. Docker's own
-#: resolver answers from the host's side of the wall, so a target that cannot
-#: send a packet out could still send names out.
+#: The upstream resolver a target is given: itself, where nothing listens.
+#: Docker's own resolver answers from the host's side of the wall, so a target
+#: that cannot send a packet out could still send names out.
 NO_DNS = "127.0.0.1"
 
-#: Interface published ports are bound to.
-#:
-#: Loopback, not 0.0.0.0. The targets labctl runs are deliberately vulnerable
-#: -- Juice Shop, DVWA -- and `docker run -p 8080:80` publishes them on every
-#: interface. The README already said "don't expose the mapped ports beyond
-#: localhost"; this makes the tool obey its own rule instead of describing it.
-#: There is no option to publish anywhere else (AGENTS.md, hard rule 5).
+#: Where ports are published. The targets are vulnerable on purpose, so there
+#: is no option to publish anywhere else (AGENTS.md, hard rule 5).
 LOOPBACK = "127.0.0.1"
 
 
-class DockerError(Exception):
-    """Raised when a docker command fails or docker isn't available."""
+class DockerError(LabctlError):
+    """Docker is missing, or a docker command failed."""
 
 
 @dataclass(frozen=True)
@@ -64,318 +52,308 @@ class Container:
         return self.container_name.removeprefix(PREFIX)
 
 
-@dataclass
-class CommandResult:
-    returncode: int
-    stdout: str
-    stderr: str
+@dataclass(frozen=True)
+class Binding:
+    """One place on this machine where a container's port is published."""
+
+    container_port: str  # "80/tcp"
+    address: str
+    host_port: int
+
+    @property
+    def exposed(self) -> bool:
+        return not ipaddress.ip_address(self.address).is_loopback
+
+    def __str__(self) -> str:
+        address = f"[{self.address}]" if ":" in self.address else self.address
+        return f"{self.container_port} -> {address}:{self.host_port}"
 
 
-def _default_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", check=False)
+@dataclass(frozen=True)
+class Report:
+    """How docker has a container set up, read back rather than assumed.
 
-
-def _merged_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
-    """Like the default runner, with stderr folded into stdout in order.
-
-    `errors="replace"` because a container may write any bytes it likes, and
-    one bad byte should not turn `labctl logs` into a traceback.
+    A container started by an older labctl can be published on every interface
+    or sit on docker's shared network. What docker did not say is an error
+    message in place of the answer.
     """
-    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, encoding="utf-8", errors="replace", check=False)
+
+    bindings: list[Binding] | DockerError
+    contained: bool | DockerError
 
 
-def _run(args: list[str], runner: Runner = _default_runner) -> CommandResult:
-    try:
-        proc = runner(args)
-    except FileNotFoundError as exc:
-        raise DockerError(
-            "docker command not found -- install Docker and make sure it's on your PATH"
-        ) from exc
-    return CommandResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
-
-
-def is_running(target: Target, runner: Runner = _default_runner) -> bool:
-    """Return True if a labctl-managed container for this target is running."""
-    result = _run(
-        ["docker", "ps", "--filter", f"name=^{target.container_name}$", "--format", "{{.Names}}"],
-        runner,
-    )
-    if result.returncode != 0:
-        raise DockerError(f"docker ps failed: {result.stderr.strip()}")
-    return target.container_name in result.stdout.splitlines()
+def _run_docker(args: list[str], merge: bool = False) -> subprocess.CompletedProcess[str]:
+    """Run docker. `merge` puts stderr into stdout, in the order written."""
+    return subprocess.run(
+        ["docker", *args], stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if merge else subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", check=False)
 
 
 def port_in_use(port: int) -> bool:
-    """Is something already listening on this host port?
-
-    Checked before calling docker, because `docker run` on a taken port fails
-    with a wall of daemon text that does not say which port or what holds it.
-    """
-    import socket
-
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.settimeout(0.3)
         return probe.connect_ex((LOOPBACK, port)) == 0
 
 
-def conflicting_ports(target: Target) -> list[int]:
-    return [host for host in target.ports.values() if port_in_use(host)]
+class Docker:
+    def __init__(self, runner: Callable[..., subprocess.CompletedProcess[str]] = _run_docker):
+        self._runner = runner
 
-
-def _docker(args: list[str], runner: Runner, what: str) -> str:
-    """Run a docker command that has to work, and return what it printed."""
-    result = _run(["docker", *args], runner)
-    if result.returncode != 0:
-        raise DockerError(f"{what}: {result.stderr.strip()}")
-    return result.stdout
-
-
-def create_network(name: str, runner: Runner = _default_runner) -> None:
-    """Make a network whose one container can be reached but cannot call out.
-
-    A target only has to answer connections docker brings to it, and those
-    arrive from the gateway address on its own subnet. So its default route is
-    pointed at an address nobody has. Turning masquerading off is a second
-    obstacle: a packet that got out anyway would carry an address that replies
-    cannot be sent to. `start` takes away the raw sockets that could ignore
-    the route.
-
-    Not `--internal`: docker does not publish ports from such a network.
-
-    What stays reachable is the gateway address itself, which is the machine
-    docker runs on: the host on Linux, a virtual machine on Docker Desktop.
-    That includes ports other containers publish on every interface.
-    """
-    for attempts_left in reversed(range(5)):
+    def _try(self, *args: str, **options) -> subprocess.CompletedProcess[str]:
         try:
-            return _create_network(name, runner)
-        except DockerError as exc:
-            # Between learning a free subnet and taking it, another `up` was
-            # faster. Anything else will not be better the second time.
-            if "overlap" not in str(exc) or not attempts_left:
-                raise
+            return self._runner(list(args), **options)
+        except FileNotFoundError as exc:
+            raise DockerError("docker command not found -- install Docker and make sure "
+                              "it's on your PATH") from exc
 
+    def _run(self, failed: str, *args: str, **options) -> str:
+        """Run a command that has to work, and return what it printed."""
+        result = self._try(*args, **options)
+        if result.returncode != 0:
+            raise DockerError(f"{failed}: {(result.stderr or result.stdout or '').strip()}")
+        return result.stdout
 
-def _create_network(name: str, runner: Runner) -> None:
-    failed = f"failed to create network '{name}'"
-    label = f"{NETWORK_LABEL}={name}"
-    # Naming the default route needs an explicit subnet, and only docker knows
-    # which are free here. Let it pick one, then ask for that one. The first
-    # network is an ordinary one, so it must never carry the target's name.
-    probe = f"{PREFIX}probe-{secrets.token_hex(4)}"
-    _docker(["network", "create", "--ipv6=false", "--label", label, probe], runner, failed)
-    try:
-        listed = _docker(["network", "inspect", "--format",
-                          "{{range .IPAM.Config}}{{.Subnet}} {{end}}", probe], runner, failed)
-        subnet = ipaddress.IPv4Network(listed.strip())
-    except ValueError as exc:
-        raise DockerError(f"{failed}: unexpected subnet ({exc})") from exc
-    finally:
-        _docker(["network", "rm", probe], runner, failed)
-    if subnet.prefixlen > 29:
-        raise DockerError(f"{failed}: docker's address pool gives {subnet}, too small")
-    if subnet.prefixlen < 28:
-        subnet = next(subnet.subnets(new_prefix=28))
-    # DefaultGatewayIPv4 is the bridge driver's own name for the address it
-    # writes into the container's default route.
-    _docker(["network", "create", "--ipv6=false", "--label", label,
-             "--subnet", str(subnet), "--gateway", str(subnet[1]),
-             "--aux-address", f"{DEFAULT_GATEWAY}={subnet[2]}",
-             "--opt", f"{MASQUERADE}=false", name], runner, failed)
+    # --- what is running ---------------------------------------------------
 
+    def running(self) -> list[Container]:
+        """Every running container with labctl's prefix, whatever the catalog says."""
+        listed = self._run("docker ps failed", "ps", "--filter", f"name=^{PREFIX}",
+                           "--format", "{{.Names}}\t{{.Image}}")
+        rows = (line.partition("\t") for line in listed.splitlines())
+        return sorted((Container(name, image) for name, _, image in rows
+                       if name.startswith(PREFIX)), key=lambda c: c.container_name)
 
-def remove_idle_networks(name: str | None = None, runner: Runner = _default_runner) -> str:
-    """Remove labctl's networks that no container uses: one target's, or all.
+    def _is_running(self, target: Target) -> bool:
+        return any(c.container_name == target.container_name for c in self.running())
 
-    By label, so a network somebody else made is left alone whatever its name.
-    Returns what docker said it removed. A failure is not reported: an empty
-    network does no harm, and the next `up` or `down --all` tries again.
-    """
-    label = NETWORK_LABEL if name is None else f"{NETWORK_LABEL}={name}"
-    for _ in range(10):
-        result = _run(["docker", "network", "prune", "--force", "--filter",
-                       f"label={label}"], runner)
-        # Docker refuses a prune while another one runs.
-        if "already running" not in result.stderr:
-            break
-        time.sleep(0.2)
-    return result.stdout
+    def _inspect(self, kind: str, names: list[str]) -> dict[str, dict | DockerError]:
+        """name -> what docker knows. One that does not exist is left out."""
+        result = self._try(kind, "inspect", "--format", "{{json .}}", *names)
+        complaint = result.stderr.strip()
+        try:
+            if result.returncode == 0 or complaint and all(
+                    "no such" in line or "not found" in line
+                    for line in complaint.lower().splitlines()):
+                found = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+                return {one["Name"].removeprefix("/"): one for one in found}
+            error = DockerError(f"docker {kind} inspect failed: {complaint}")
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            error = DockerError(f"unexpected answer from docker ({exc!r})")
+        if len(names) == 1:
+            return {names[0]: error}
+        # One that docker cannot inspect must not hide the others.
+        return {k: v for name in names for k, v in self._inspect(kind, [name]).items()}
 
+    def report(self, targets: Iterable[Target | Container]) -> dict[str, Report]:
+        """container name -> how it is set up, in two docker calls for all of them."""
+        names = [t.container_name for t in targets]
+        containers = self._inspect("container", names)
+        networks = self._inspect("network", names)
+        return {name: Report(_answer(containers.get(name), _bindings),
+                             _answer(containers.get(name), _contained, name, networks.get(name)))
+                for name in names}
 
-def is_contained(target: Target | Container, runner: Runner = _default_runner) -> bool:
-    """Whether docker has this container set up the way `start` does it.
+    def bindings(self, target: Target) -> list[Binding]:
+        """Where a running target is published."""
+        name = target.container_name
+        found = self._inspect("container", [name]).get(name)
+        running = found is not None and _answer(found, lambda one: one["State"]["Running"])
+        if running is False:
+            raise _not_running(target)
+        bindings = _answer(found, _bindings)
+        for answer in (running, bindings):
+            if isinstance(answer, DockerError):
+                raise answer
+        return bindings
 
-    Read back, like the port bindings: a container started by an older labctl
-    sits on docker's shared default network and can reach the internet.
-    """
-    name = target.container_name
-    failed = f"failed to inspect '{name}'"
-    try:
-        container = json.loads(_docker(["inspect", "--format", "{{json .}}", name],
-                                       runner, failed))
-        host = container["HostConfig"]
-        if (list(container["NetworkSettings"]["Networks"]) != [name]
-                or host["Dns"] != [NO_DNS]
-                or host["Privileged"]
-                or host["CapAdd"]
-                or not {"NET_RAW", "CAP_NET_RAW"} & set(host["CapDrop"] or [])):
-            return False
-        network = json.loads(_docker(["network", "inspect", "--format", "{{json .}}", name],
-                                     runner, failed))
-        configs = network["IPAM"]["Config"]
-        return (network["Options"].get(MASQUERADE) == "false"
-                and not network["EnableIPv6"]
-                and len(network["Containers"]) == 1
-                and len(configs) == 1
-                and DEFAULT_GATEWAY in (configs[0].get("AuxiliaryAddresses") or {}))
-    except (AttributeError, KeyError, TypeError, ValueError) as exc:
-        raise DockerError(f"{failed}: unexpected answer from docker ({exc!r})") from exc
+    def logs(self, target: Target) -> str:
+        """Everything the container has written, stdout and stderr in order."""
+        if not self._is_running(target):
+            raise _not_running(target)
+        return self._run(f"failed to get logs for '{target.name}'",
+                         "logs", target.container_name, merge=True)
 
+    # --- starting and stopping ---------------------------------------------
 
-def start(target: Target, runner: Runner = _default_runner,
-          check_ports: bool = True) -> None:
-    """Start a target's container, published on loopback only and cut off from
-    the internet (see `create_network`).
+    def start(self, target: Target, check_ports: bool = True) -> None:
+        """Start a target, published on loopback only and cut off from the
+        internet (see `_create_network`), or raise and leave nothing behind.
 
-    Args:
-        check_ports: probe host ports first so a conflict is reported in
-            terms of the port rather than a docker daemon error.
-
-    Raises DockerError if already running, on a port conflict, or on failure.
-    """
-    if is_running(target, runner):
-        raise DockerError(f"'{target.name}' is already running")
-
-    if check_ports:
-        taken = conflicting_ports(target)
+        `check_ports` looks at the host ports first, because docker's own
+        message does not say which one is taken.
+        """
+        name = target.container_name
+        if self._is_running(target):
+            raise DockerError(f"'{target.name}' is already running")
+        taken = [str(p) for p in target.ports.values() if check_ports and port_in_use(p)]
         if taken:
-            ports = ", ".join(str(p) for p in taken)
             raise DockerError(
-                f"cannot start '{target.name}': host port(s) {ports} already in "
-                f"use. Stop whatever is listening, or change the host port in "
-                f"the catalog entry."
-            )
+                f"cannot start '{target.name}': host port(s) {', '.join(taken)} already in "
+                f"use. Stop whatever is listening, or change the host port in the catalog entry.")
 
-    network = target.container_name
-    remove_idle_networks(network, runner)  # left behind if the target last crashed
-    create_network(network, runner)
-    args = ["run", "-d", "--rm", "--name", target.container_name,
-            "--network", network, "--dns", NO_DNS, "--cap-drop", "NET_RAW"]
-    for container_port, host_port in target.ports.items():
-        # The bind address is the point. Without it docker publishes on
-        # 0.0.0.0 and a known-exploitable app is reachable by anyone on the
-        # same network.
-        args += ["-p", f"{LOOPBACK}:{host_port}:{container_port}"]
-    args.append(target.image)
+        self.remove_idle_networks(name)  # left behind if the target last crashed
+        self._create_network(name)
+        # Without an address docker publishes on every interface.
+        publish = [arg for container_port, host_port in target.ports.items()
+                   for arg in ("-p", f"{LOOPBACK}:{host_port}:{container_port}")]
+        run = f"{RUN_LABEL}={secrets.token_hex(8)}"
+        try:
+            self._run(f"failed to start '{target.name}'", "run", "-d", "--rm", "--name", name,
+                      "--label", run, "--network", name, "--dns", NO_DNS,
+                      "--cap-drop", "NET_RAW", *publish, target.image)
+            contained = self.report([target])[name].contained
+            if contained is not True:
+                if not self._is_running(target):
+                    raise DockerError(f"'{target.name}' exited right after starting")
+                if contained is not False:
+                    raise contained
+                raise DockerError(f"'{target.name}' came up without its network "
+                                  f"containment and is not left running")
+        except (DockerError, KeyboardInterrupt) as exc:
+            self._remove(target, run, exc)
+            self.remove_idle_networks(name)
+            raise
 
-    container_id = ""
-    try:
-        container_id = _docker(args, runner, f"failed to start '{target.name}'").strip()
-        if not is_contained(target, runner):
-            if not is_running(target, runner):
-                raise DockerError(f"'{target.name}' exited right after starting")
-            raise DockerError(f"'{target.name}' came up without its network "
-                              f"containment and is not left running")
-    except (DockerError, KeyboardInterrupt):
-        # By id: under the name there may be one that a second `up` started.
-        if container_id:
-            gone = _run(["docker", "rm", "--force", container_id], runner)
+    def _remove(self, target: Target, run: str, why: BaseException) -> None:
+        """Remove what one `docker run` made, if it made anything.
+
+        By its label: under the name there may be one that a second `up`
+        started. After Ctrl+C docker may still be making it, so wait for it.
+        """
+        wait = isinstance(why, KeyboardInterrupt)
+        for _ in range(8 if wait else 1):
+            found = self._try("ps", "--all", "--quiet", "--filter", f"label={run}")
+            gone = self._try("rm", "--force", *found.stdout.split()) if found.stdout else found
             if gone.returncode != 0 and "no such container" not in gone.stderr.lower():
                 raise DockerError(f"could not remove '{target.name}', it may STILL BE "
-                                  f"RUNNING: {gone.stderr.strip()}") from None
-        remove_idle_networks(network, runner)
-        raise
+                                  f"RUNNING: {gone.stderr.strip()} (after: {why or 'Ctrl+C'})") from None
+            if found.stdout:
+                return
+            if wait:
+                time.sleep(0.25)
+
+    def stop(self, container: Container) -> None:
+        """Stop a container and remove its network."""
+        name = container.container_name
+        self._run(f"failed to stop '{container.name}'", "stop", name)
+        # `--rm` removes the container a moment after `stop` returns, and until
+        # then the network counts as used.
+        for _ in range(4):
+            if name in self.remove_idle_networks(name):
+                break
+            time.sleep(0.3)
+
+    def _create_network(self, name: str) -> None:
+        """Make a network whose one container can be reached but cannot call out.
+
+        A target only has to answer connections docker brings to it, and those
+        arrive from the gateway address on its own subnet. So its default route
+        points at an address nobody has. Turning masquerading off is a second
+        obstacle: a packet that got out anyway would carry an address that
+        replies cannot be sent to. `start` takes away the raw sockets that could
+        ignore the route.
+
+        Not `--internal`: docker does not publish ports from such a network.
+
+        What stays reachable is the gateway address itself, which is the machine
+        docker runs on: the host on Linux, a virtual machine on Docker Desktop.
+        That includes ports other containers publish on every interface.
+        """
+        for attempts_left in reversed(range(5)):
+            try:
+                return self._try_create_network(name)
+            except DockerError as exc:
+                # Between learning a free subnet and taking it, another `up` was
+                # faster. Anything else will not be better the second time.
+                if "overlap" not in str(exc) or not attempts_left:
+                    raise
+
+    def _try_create_network(self, name: str) -> None:
+        failed = f"failed to create network '{name}'"
+        create = ("network", "create", "--ipv6=false", "--label", f"{NETWORK_LABEL}={name}")
+        # Naming the default route needs an explicit subnet, and only docker knows
+        # which are free here. Let it pick one, then ask for that one. The first
+        # network is an ordinary one, so it must never carry the target's name.
+        probe = f"{PREFIX}probe-{secrets.token_hex(4)}"
+        self._run(failed, *create, probe)
+        try:
+            subnet = ipaddress.IPv4Network(self._run(
+                failed, "network", "inspect", "--format",
+                "{{range .IPAM.Config}}{{.Subnet}} {{end}}", probe).strip())
+        except ValueError as exc:
+            raise DockerError(f"{failed}: unexpected subnet ({exc})") from exc
+        finally:
+            self._run(failed, "network", "rm", probe)
+        if subnet.prefixlen > 29:
+            raise DockerError(f"{failed}: docker's address pool gives {subnet}, too small")
+        if subnet.prefixlen < 28:
+            subnet = next(subnet.subnets(new_prefix=28))
+        # DefaultGatewayIPv4 is the bridge driver's own name for the address it
+        # writes into the container's default route.
+        self._run(failed, *create, "--subnet", str(subnet), "--gateway", str(subnet[1]),
+                  "--aux-address", f"{DEFAULT_GATEWAY}={subnet[2]}",
+                  "--opt", f"{MASQUERADE}=false", name)
+
+    def remove_idle_networks(self, name: str | None = None) -> str:
+        """Remove labctl's networks that no container uses: one target's, or all.
+
+        By label, so a network somebody else made is left alone whatever its name.
+        Returns what docker said it removed. A failure is not reported: an empty
+        network does no harm, and the next `up` or `down --all` tries again.
+        """
+        label = NETWORK_LABEL if name is None else f"{NETWORK_LABEL}={name}"
+        for _ in range(10):
+            result = self._try("network", "prune", "--force", "--filter", f"label={label}")
+            # Docker refuses a prune while another one runs.
+            if "already running" not in result.stderr:
+                break
+            time.sleep(0.2)
+        return result.stdout
 
 
-def stop(target: Target | Container, runner: Runner = _default_runner) -> None:
-    """Stop a target's container and remove its network.
-
-    Raises DockerError if it isn't running or on failure.
-    """
-    if not is_running(target, runner):
-        raise DockerError(f"'{target.name}' is not running")
-
-    result = _run(["docker", "stop", target.container_name], runner)
-    if result.returncode != 0:
-        raise DockerError(f"failed to stop '{target.name}': {result.stderr.strip()}")
-    # `--rm` removes the container a moment after `stop` returns, and until
-    # then the network counts as used.
-    for _ in range(4):
-        if target.container_name in remove_idle_networks(target.container_name, runner):
-            break
-        time.sleep(0.3)
+def _not_running(target: Target) -> DockerError:
+    return DockerError(f"'{target.name}' is not running. Start it with "
+                       f"`labctl up {target.name}`.")
 
 
-def published_bindings(target: Target | Container,
-                       runner: Runner = _default_runner) -> dict[str, list[str]]:
-    """container port -> host bindings, as docker actually has them.
-
-    A list, because one container port can be published more than once, and a
-    loopback binding must not hide a public one beside it.
-
-    Read back from the daemon rather than inferred from the catalog, so
-    "is this exposed?" is answered by what is running, not by what was asked
-    for. A container started by an older labctl is still on 0.0.0.0.
-    """
-    result = _run(["docker", "port", target.container_name], runner)
-    if result.returncode != 0:
-        raise DockerError(f"docker port failed: {result.stderr.strip()}")
-    bindings: dict[str, list[str]] = {}
-    for line in result.stdout.splitlines():
-        # "80/tcp -> 127.0.0.1:8080"
-        left, sep, right = line.partition(" -> ")
-        if sep:
-            bindings.setdefault(left.strip(), []).append(right.strip())
-    return bindings
+def _answer(record: dict | DockerError | None, read: Callable, *more):
+    """What `read` makes of docker's record of a container, or why it cannot."""
+    if record is None:
+        return DockerError("the container is gone")
+    if isinstance(record, DockerError):
+        return record
+    try:
+        return read(record, *more)
+    except DockerError as exc:
+        return exc
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        return DockerError(f"unexpected answer from docker ({exc!r})")
 
 
-def running_containers(runner: Runner = _default_runner) -> list[Container]:
-    """Every running container with labctl's prefix, whatever the catalog says.
-
-    The catalog is a file people edit. Asking it what is running lost track of
-    a vulnerable container as soon as its entry was renamed or removed.
-    """
-    result = _run(
-        ["docker", "ps", "--filter", f"name=^{PREFIX}", "--format",
-         "{{.Names}}\t{{.Image}}"],
-        runner,
-    )
-    if result.returncode != 0:
-        raise DockerError(f"docker ps failed: {result.stderr.strip()}")
-    containers = []
-    for line in result.stdout.splitlines():
-        name, _, image = line.partition("\t")
-        if name.startswith(PREFIX):
-            containers.append(Container(name, image))
-    return sorted(containers, key=lambda c: c.container_name)
+def _bindings(container: dict) -> list[Binding]:
+    # A port that is exposed but not published has None here. A container port
+    # can be published twice, and a public binding must not hide behind a
+    # loopback one. No address means every interface.
+    ports = container["NetworkSettings"]["Ports"]
+    return [Binding(port, one["HostIp"] or "0.0.0.0", int(one["HostPort"]))
+            for port, published in sorted(ports.items()) for one in published or []]
 
 
-def list_running(targets: dict[str, Target], runner: Runner = _default_runner) -> list[str]:
-    """Return the names of catalog targets that currently have a running container."""
-    running_container_names = {c.container_name for c in running_containers(runner)}
-    return [
-        name
-        for name, target in targets.items()
-        if target.container_name in running_container_names
-    ]
-
-
-def logs(target: Target, runner: Runner | None = None) -> str:
-    """Return everything a target's running container has written.
-
-    Both of its streams, in the order they were written: servers commonly
-    log errors to stderr, and returning stdout alone dropped those lines.
-
-    Raises DockerError if the target isn't currently running or the
-    underlying `docker logs` command fails.
-    """
-    if not is_running(target, runner or _default_runner):
-        raise DockerError(f"'{target.name}' is not running")
-
-    result = _run(["docker", "logs", target.container_name], runner or _merged_runner)
-    if result.returncode != 0:
-        reason = (result.stderr or result.stdout or "").strip()
-        raise DockerError(f"failed to get logs for '{target.name}': {reason}")
-    return result.stdout
+def _contained(container: dict, name: str, network: dict | DockerError | None) -> bool:
+    """Whether docker has this container set up the way `start` does it."""
+    host = container["HostConfig"]
+    if (list(container["NetworkSettings"]["Networks"]) != [name]
+            or host["Dns"] != [NO_DNS]
+            or host["Privileged"]
+            or host["CapAdd"]
+            or not {"NET_RAW", "CAP_NET_RAW"} & set(host["CapDrop"] or [])):
+        return False
+    if isinstance(network, DockerError):
+        raise network
+    configs = network["IPAM"]["Config"]
+    return (network["Options"].get(MASQUERADE) == "false"
+            and not network["EnableIPv6"]
+            and len(network["Containers"]) == 1
+            and len(configs) == 1
+            and DEFAULT_GATEWAY in (configs[0].get("AuxiliaryAddresses") or {}))
