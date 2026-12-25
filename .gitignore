@@ -12,9 +12,6 @@ labctl/data/lab-access.log
 
 # Simulator run artifacts
 *.access.log
-DOCUMENTATION.md
-learning.md
-SESSION_OVERVIEW.md
 
 # Editor state, not project configuration. `scripts/setup-venvs.ps1` writes
 # .vscode/settings.json so VS Code picks up this project's own interpreter;

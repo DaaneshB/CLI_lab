@@ -1,11 +1,7 @@
-"""Loads and represents the bundled catalog of lab targets.
+"""Loads the catalog of lab targets, labctl/data/catalog.yaml.
 
-The catalog is a small, hand-maintained YAML file (labctl/data/catalog.yaml)
-describing each target: its name, the Docker image to run, port mappings,
-and a short description. Keeping this as a flat data file (rather than a
-database) is deliberate for v0.1 -- there's nothing here that needs to be
-mutated at runtime, so a file you can read and edit directly is simpler
-than a migration-having database would be.
+A flat file on purpose: nothing changes it at runtime, and a target is added
+by editing it.
 """
 
 from __future__ import annotations
@@ -14,6 +10,11 @@ import dataclasses
 from pathlib import Path
 
 import yaml
+
+from labctl import LabctlError
+
+#: In front of the name of every container labctl starts, and of its network.
+PREFIX = "labctl-"
 
 DEFAULT_CATALOG_PATH = Path(__file__).parent / "data" / "catalog.yaml"
 
@@ -28,29 +29,22 @@ class Target:
 
     @property
     def container_name(self) -> str:
-        """The Docker container name labctl uses for this target.
-
-        Prefixed so `docker ps --filter name=^labctl-` finds them and leaves
-        out everything else on the user's machine.
-        """
-        return f"labctl-{self.name}"
+        return PREFIX + self.name
 
 
-class CatalogError(Exception):
+class CatalogError(LabctlError):
     """Raised when the catalog file is missing or malformed."""
 
 
 def load_catalog(path: Path | None = None) -> dict[str, Target]:
     """Load the target catalog from YAML into a name -> Target mapping."""
     catalog_path = path or DEFAULT_CATALOG_PATH
-    if not catalog_path.exists():
-        raise CatalogError(f"Catalog file not found: {catalog_path}")
-
-    with catalog_path.open(encoding="utf-8") as f:
-        try:
-            raw = yaml.safe_load(f) or {}
-        except (yaml.YAMLError, ValueError) as exc:  # ValueError: not UTF-8, bad date
-            raise CatalogError(f"Catalog file is not valid YAML: {exc}") from exc
+    try:
+        raw = yaml.safe_load(catalog_path.read_text(encoding="utf-8")) or {}
+    except OSError as exc:
+        raise CatalogError(f"Catalog file cannot be read: {exc}") from exc
+    except (yaml.YAMLError, ValueError) as exc:  # ValueError: not UTF-8, bad date
+        raise CatalogError(f"Catalog file is not valid YAML: {exc}") from exc
 
     if not isinstance(raw, dict):
         raise CatalogError(f"Catalog file must be a mapping at the top level: {catalog_path}")
@@ -65,7 +59,9 @@ def load_catalog(path: Path | None = None) -> dict[str, Target]:
     targets: dict[str, Target] = {}
     for entry in targets_raw:
         try:
-            name = entry["name"]
+            name, image = entry["name"], entry["image"]
+            if not isinstance(name, str) or not isinstance(image, str):
+                raise ValueError("name and image must be text")
             if name in targets:
                 raise CatalogError(f"Duplicate target name in catalog: {name!r}")
             ports = {int(k): int(v) for k, v in entry.get("ports", {}).items()}
@@ -74,7 +70,7 @@ def load_catalog(path: Path | None = None) -> dict[str, Target]:
                     raise ValueError(f"port out of range: {port}")
             targets[name] = Target(
                 name=name,
-                image=entry["image"],
+                image=image,
                 description=entry.get("description", ""),
                 ports=ports,
                 notes=entry.get("notes", ""),
