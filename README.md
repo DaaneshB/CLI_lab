@@ -46,16 +46,6 @@ pip install -e ".[dev]"
 If this checkout sits inside the [SIEM](https://github.com/DaaneshB/SIEM)'s,
 its `scripts\setup-venvs.ps1` sets up all three projects at once.
 
-The `pip install -r requirements-dev.txt` fallback that used to be here is
-gone, and the reason is worth recording: `pip install -e .` had never
-actually worked. This repository has several top-level directories, and
-setuptools refuses to guess which is the package in a flat layout with more
-than one -- so the install failed with "Multiple top-level packages
-discovered" and the fallback quietly covered for it, which also meant the
-`labctl` console script below could not be installed. `pyproject.toml` now
-declares the package explicitly. Found the first time a virtual environment
-was built from that file.
-
 ## Usage
 
 One at a time; `watch` runs until Ctrl+C. The first `up` of a target downloads
@@ -94,12 +84,9 @@ targets:
 
 These are intentionally vulnerable applications.
 
-**Ports bind `127.0.0.1` only.** `labctl up` publishes to loopback, so a
-target is reachable from this machine and nowhere else. That used to be a note
-asking you to be careful; it is now what the tool does.
-
-There is no option to publish anywhere else. If the lab runs on a VM, reach it
-through an SSH tunnel (`ssh -L 3000:127.0.0.1:3000 <vm>`).
+**Ports bind `127.0.0.1` only.** A target is reachable from this machine and
+nowhere else, and there is no option to change that. If the lab runs on a VM,
+reach it through an SSH tunnel (`ssh -L 3000:127.0.0.1:3000 <vm>`).
 
 **A target cannot call out.** Each one is alone on a network of its own, with
 no route to the internet or to another target, no name resolution and no raw
@@ -116,6 +103,8 @@ started by an older version can be on every interface, shown as `EXPOSED`, or on
 docker's shared network, shown as `NOT CONTAINED`: run `down` and `up` on it. One
 whose catalog entry has since been removed is still listed. If its image is not
 in the catalog either, `down` asks before stopping it (`--yes` answers for you).
+Both work with a catalog that cannot be read, so a typo in it never keeps a
+target running; `down` then asks about each one.
 
 ## Running tests
 
@@ -124,11 +113,12 @@ pytest
 ruff check .
 ```
 
-Docker-related tests use a fake command runner (see `tests/test_docker_backend.py`)
-so the suite doesn't require a real Docker daemon. That means passing
-tests confirm the command-building logic is correct, not that Docker
-itself is installed/working on your machine -- do one manual
-`labctl up juice-shop` after setup to confirm end-to-end.
+The tests use a stand-in for docker (`tests/fake_docker.py`), so they need no
+daemon and cannot show that yours works: run `labctl up juice-shop` once after
+setup. The attack payloads are also checked against the IPS's own matcher when
+that checkout is beside this one and `ipsd` is built.
+
+How the code is organized is in [DOCUMENTATION.md](DOCUMENTATION.md).
 
 ## Seeing the traffic
 

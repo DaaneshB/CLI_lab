@@ -22,8 +22,9 @@ This repo is the Docker-based vulnerable-target range with HTTP access-log telem
 ## Hard rules for this repo
 
 1. **This sensor must never require the SIEM.** It runs with `soc_core`
-   uninstalled and nothing listening on the ingest socket. `LABCTL_SIEM_EMIT=0`
-   disables the hook entirely. There are tests asserting this; they are not
+   uninstalled and nothing listening on the ingest socket. The socket is the
+   only way it sends; it never imports `soc_core`. `LABCTL_SIEM_EMIT=0`
+   turns sending off. There are tests asserting this; they are not
    optional.
 2. **`labctl/generated_signatures.py` is generated.** It is compiled from
    `rules/*.yml` in the SIEM repo via `soc-sigma compile`. Edit the Sigma
@@ -60,8 +61,16 @@ ruff check .
 | 2026-12-23 | Remove labctl's own dashboard once the SIEM shows the same data (last step of the plan) | DB |
 | 2026-12-23 | Contain targets with a network of their own; no recording relay for now | DB |
 | 2026-12-23 | Targets run on demand, never around the clock | DB |
+| 2026-12-24 | Send to the SIEM over the socket only; remove the `soc_core` import fallback | DB |
+| 2026-12-24 | Delete `learning.md` and `SESSION_OVERVIEW.md`, which described the removed dashboard | DB |
 
 ## Progress log
+
+### 2026-12-24
+- Architecture pass: one place for errors, one stop path, `Docker` returns
+  parsed reports, `telemetry` no longer sends. `status` and `down` work with a
+  catalog that cannot be read.
+- An attack request goes out in one piece, exactly as the tests check it.
 
 ### 2026-12-23
 - `watch` finds a collector that starts late or restarts, and says when it is

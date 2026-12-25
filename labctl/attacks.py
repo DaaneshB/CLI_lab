@@ -1,111 +1,78 @@
-"""Attack traffic against a running lab target, for exercising the IPS.
+"""Attack traffic against a running lab target, for the IPS to capture.
 
-Why this exists
----------------
-`labctl up juice-shop` starts a container and nothing else. The only writer
-of the access log was the synthetic traffic simulator, so a *real* target
-produced no SIEM data at all -- its dashboard filled up anyway, from the
-simulator, which is why the gap went unnoticed. This closes the first half
-of it: real requests, over the loopback interface, where the IPS sniffer
-captures them as packets and writes detections to its own log, which
-`soc-ingest tail` already feeds into the store.
+`IPS/tools/watch_lab.py` watches the target's network and logs what it
+detects, which exercises live capture end to end.
 
-That makes this the first thing in the project that exercises the live
-capture path end to end rather than replaying a file.
+These are real attack payloads, so two things are not configurable:
 
-Safety
-------
-This sends genuine attack payloads, so the constraints are deliberate and
-not configurable:
-
-* **The host is hardcoded to 127.0.0.1.** There is no host argument and no
-  environment override. A generator that can be aimed is a scanner; this one
-  can only ever reach a service on the loopback interface of the machine
-  running it.
-* **The port must belong to the target's own container.** The catalog names
-  the container port and docker says where that one is published, so it
-  cannot be walked across arbitrary services even on loopback.
-* **The target must be a labctl container, and running.** Checked before
-  anything is sent.
-
-The payloads below are lifted from the IPS signature set, so a detection
-proves the whole chain. They are aimed at deliberately vulnerable
-applications on your own machine; they are not novel, and nothing here is
-more dangerous than the target already is.
+* The host is 127.0.0.1. A generator that can be aimed is a scanner.
+* The port is the one docker says the target's own container is published on,
+  so it cannot be walked across other services on this machine either.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import http.client
-import ipaddress
+import socket
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 
+from labctl import LabctlError
 from labctl.catalog import Target
-from labctl.docker_backend import LOOPBACK, published_bindings
+from labctl.docker_backend import LOOPBACK, Docker
 
-#: Hard ceiling on requests per run, and on rate. These are not tuning knobs
-#: for throughput -- they exist so a mistyped --count cannot turn this into a
-#: flood against a container that is also being inspected packet by packet.
+#: So that a mistyped --count or --delay is not a flood.
 MAX_COUNT = 2000
 MIN_DELAY_SECONDS = 0.02
 REQUEST_TIMEOUT_SECONDS = 10.0
 
 
+class AttackError(LabctlError):
+    """The run cannot start as asked."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Payload:
-    """One request, the signature it should trip, and that rule's pattern.
+    """One request, and the IPS signature it was written around.
 
-    `expects_pattern` is carried alongside the rule name so the payload set
-    can be *verified* rather than asserted: a test checks that the pattern
-    really appears in the bytes this payload puts on the wire. Without that,
-    a payload that no longer matches anything looks identical to one that
-    does, and the only symptom is detections quietly never firing.
+    The tests check that `expects_pattern` is in what is sent and belongs to
+    `expects_rule`. It is no promise about which rule names the alert: the IPS
+    reports the pattern that ends earliest, so a traversal path to `id_rsa`
+    trips the `../../` rule before the one for the key.
     """
 
     label: str
     method: str
     path: str
-    #: The rule this payload was written around. NOT a promise about which
-    #: rule fires: Aho-Corasick returns the pattern that *ends earliest* in
-    #: the payload, so a traversal path carrying `id_rsa` trips
-    #: "Path Traversal Dot-Dot" on the `../../` prefix long before it reaches
-    #: the credential pattern. Both are true positives; only the label
-    #: differs. Reported as the pattern carried rather than the rule
-    #: expected, because the latter would be wrong about half the time.
     expects_rule: str
     expects_pattern: str
     body: str | None = None
 
     def wire(self) -> str:
-        """The request text an inspector sees, near enough for verification.
+        """The whole request, exactly as `send_one` puts it on the wire.
 
-        The IPS reassembles nothing: it matches on a single packet's payload.
-        For requests this small that is the request line, the headers and the
-        body in one segment, which is what this reproduces.
+        In one piece, because the IPS matches packet by packet. Written out
+        here because an HTTP library would send the body separately, and may
+        encode the path.
         """
-        text = f"{self.method} {self.path} HTTP/1.1\r\n"
-        if self.body is not None:
-            text += "Content-Type: application/json\r\n"
-        text += "\r\n"
-        if self.body is not None:
-            text += self.body
-        return text
+        body = self.body or ""
+        headers = [
+            f"{self.method} {self.path} HTTP/1.1",
+            "Host: localhost",
+            # So that these are not taken for a real intrusion in a log.
+            "User-Agent: labctl-attack/1.0 (lab traffic generator)",
+            "Accept: */*",
+            "Connection: close",
+        ]
+        if body:
+            headers += ["Content-Type: application/json", f"Content-Length: {len(body.encode())}"]
+        return "\r\n".join([*headers, "", body])
 
 
-#: Drawn from Configurations/rules.json, and split by a constraint that is
-#: easy to miss: **a space terminates the HTTP request line.**
-#:
-#: The first version of this set ran every payload through `urlencode`, which
-#: turned "' OR 1=1--" into "%27+OR+1%3D1--". The matcher does substring
-#: comparison on raw packet bytes and does not URL-decode, so almost nothing
-#: would have matched -- real traffic, real capture, and zero detections,
-#: which would have read as a capture fault.
-#:
-#: So: patterns without spaces go in the URL raw, and patterns with spaces go
-#: in a request body, where spaces are legal. Most HTTP signatures
-#: can be reached the first way, the rest only the second.
+#: From the IPS's Configurations/rules.json. The IPS compares raw bytes and
+#: does not decode them, so nothing here is URL-encoded unless the pattern is.
+#: A space ends the request line, so a pattern with one goes in a body.
 PAYLOADS: tuple[Payload, ...] = (
     # --- raw in the URL (pattern contains no space) ---
     Payload("sqli-union-encoded", "GET",
@@ -170,7 +137,7 @@ PAYLOADS: tuple[Payload, ...] = (
 )
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True)
 class Attempt:
     """What happened to one request."""
 
@@ -180,108 +147,50 @@ class Attempt:
 
     @property
     def delivered(self) -> bool:
-        """Whether the bytes reached the server.
-
-        Any HTTP status counts. A 404 or a 500 still crossed the wire, which
-        is all the IPS needs -- it inspects packets, not responses. Treating
-        a non-200 as failure would under-report delivery and send someone
-        hunting a capture problem that does not exist.
-        """
+        """Any status counts, a 404 too: the IPS inspects packets, not answers."""
         return self.status is not None
 
 
-def _loopback_port(target: Target) -> int | None:
-    """The host port docker publishes the target's first reachable port on."""
-    bindings = published_bindings(target)
-    for container_port in target.ports:
-        for binding in bindings.get(f"{container_port}/tcp", []):
-            address, _, host_port = binding.rpartition(":")
-            # 0.0.0.0 is what a labctl from before the loopback default left
-            # behind. It includes loopback, which is where this connects.
-            if address in (LOOPBACK, "0.0.0.0"):
-                return int(host_port)
-    return None
+def _loopback_port(docker: Docker, target: Target) -> int:
+    """The host port the target's container really answers on.
 
-
-def resolve_endpoint(target: Target) -> tuple[str, int]:
-    """The loopback host and port the target's container really answers on.
-
-    Read back from docker, not taken from the catalog. The catalog says where
-    the next `up` will publish; if its port was edited while the container
-    kept running, that number belongs to nobody, or to something else on this
-    machine, and real attack traffic must not go there. Raises rather than
-    guessing for the same reason.
+    From docker, not the catalog: if the catalog was edited while the container
+    ran, its port may belong to something else on this machine by now.
     """
-    if not target.ports:
-        raise ValueError(f"target {target.name!r} publishes no ports")
-    host_port = _loopback_port(target)
-    if host_port is None:
-        raise ValueError(
-            f"docker reports no port of {target.name!r} published on "
-            f"{LOOPBACK}. Run `labctl down {target.name}` and then "
-            f"`labctl up {target.name}`.")
-
-    # Belt and braces. LOOPBACK is a module constant, so this cannot fail
-    # today -- it is here so that if anyone ever makes the host configurable,
-    # the attempt fails loudly at this line instead of quietly aiming real
-    # attack traffic at someone else's machine.
-    if not ipaddress.ip_address(LOOPBACK).is_loopback:
-        raise ValueError(f"refusing to attack non-loopback host {LOOPBACK!r}")
-    return LOOPBACK, host_port
+    bindings = docker.bindings(target)
+    for port in target.ports:
+        for binding in bindings:
+            # 0.0.0.0 is what an old labctl left behind. It includes loopback.
+            if binding.container_port == f"{port}/tcp" and binding.address in (LOOPBACK, "0.0.0.0"):
+                return binding.host_port
+    raise AttackError(f"docker reports no port of '{target.name}' published on {LOOPBACK}. "
+                      f"Run `labctl down {target.name}` and then `labctl up {target.name}`.")
 
 
-def send_one(host: str, port: int, payload: Payload,
-             opener: Callable[..., http.client.HTTPConnection] | None = None) -> Attempt:
-    """Send a single payload. Never raises -- the result carries the outcome.
-
-    A connection error mid-run is information, not a reason to abandon the
-    remaining payloads: a container that dies halfway through should produce
-    a partial report, not a traceback and no summary at all.
-    """
-    connect = opener or http.client.HTTPConnection
-    conn = None
+def send_one(port: int, payload: Payload) -> Attempt:
+    """Send one payload. Never raises: a container that dies halfway through a
+    run should cost the rest of the payloads, not the summary."""
     try:
-        conn = connect(host, port, timeout=REQUEST_TIMEOUT_SECONDS)
-        headers = {
-            # A recognisable agent, so these are identifiable as the lab's own
-            # traffic in a log someone reads later rather than looking like a
-            # real intrusion attempt.
-            "User-Agent": "labctl-attack/1.0 (lab traffic generator)",
-            "Accept": "*/*",
-        }
-        if payload.body is not None:
-            headers["Content-Type"] = "application/json"
-        conn.request(payload.method, payload.path, body=payload.body, headers=headers)
-        response = conn.getresponse()
-        status = response.status
-        response.read()
-        return Attempt(payload, status)
-    except Exception as exc:
+        with socket.create_connection((LOOPBACK, port), REQUEST_TIMEOUT_SECONDS) as conn:
+            conn.sendall(payload.wire().encode())
+            with http.client.HTTPResponse(conn, method=payload.method) as response:
+                response.begin()  # the status is all that is wanted
+                return Attempt(payload, response.status)
+    except Exception as exc:  # noqa: BLE001 - the answer comes from a vulnerable app
         return Attempt(payload, None, error=f"{type(exc).__name__}: {exc}")
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
 
 
-def run(target: Target, count: int = len(PAYLOADS), delay: float = 0.2,
-        opener: Callable[..., http.client.HTTPConnection] | None = None,
-        sleeper: Callable[[float], None] = time.sleep) -> Iterator[Attempt]:
-    """Yield an Attempt per request, cycling the payload set.
+def run(docker: Docker, target: Target, count: int = len(PAYLOADS),
+        delay: float = 0.2) -> tuple[int, Iterator[Attempt]]:
+    """The port to be attacked, and the attempts, each sent as it is asked for."""
+    if not 1 <= count <= MAX_COUNT:
+        raise AttackError(f"count must be between 1 and {MAX_COUNT}")
+    port = _loopback_port(docker, target)
 
-    A generator so the CLI can print each line as it happens: a run of a few
-    hundred requests that printed nothing until the end would look hung.
-    """
-    if count < 1:
-        raise ValueError("count must be at least 1")
-    if count > MAX_COUNT:
-        raise ValueError(f"count must be at most {MAX_COUNT}")
-    delay = max(float(delay), MIN_DELAY_SECONDS)
+    def attempts() -> Iterator[Attempt]:
+        for index in range(count):
+            if index:
+                time.sleep(max(delay, MIN_DELAY_SECONDS))
+            yield send_one(port, PAYLOADS[index % len(PAYLOADS)])
 
-    host, port = resolve_endpoint(target)
-    for index in range(count):
-        if index:
-            sleeper(delay)
-        yield send_one(host, port, PAYLOADS[index % len(PAYLOADS)], opener=opener)
+    return port, attempts()

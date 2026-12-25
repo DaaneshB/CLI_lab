@@ -1,28 +1,16 @@
-"""Command-line entry point for labctl."""
+"""The `labctl` command: arguments in, printed lines and an exit code out.
+
+A command returns its exit code, or raises LabctlError for `main` to report.
+"""
 
 from __future__ import annotations
 
 import argparse
-import os
-import pathlib
 import sys
 
-from labctl import attacks
+from labctl import LabctlError, attacks, siem, telemetry
 from labctl.catalog import CatalogError, Target, load_catalog
-from labctl.docker_backend import (
-    LOOPBACK,
-    Container,
-    DockerError,
-    is_contained,
-    is_running,
-    list_running,
-    logs,
-    published_bindings,
-    remove_idle_networks,
-    running_containers,
-    start,
-    stop,
-)
+from labctl.docker_backend import LOOPBACK, Container, Docker, DockerError
 
 
 def _seconds(text: str) -> float:
@@ -33,111 +21,107 @@ def _seconds(text: str) -> float:
     return value
 
 
+def _delay(text: str) -> float:
+    value = float(text)
+    if not 0 <= value <= 3600:
+        raise argparse.ArgumentTypeError("must be from 0 to 3600")
+    return max(value, attacks.MIN_DELAY_SECONDS)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="labctl",
-        description="Spin up and tear down Docker-based vulnerable practice targets.",
-    )
+        description="Spin up and tear down Docker-based vulnerable practice targets.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("list", help="List all targets in the catalog")
+    def command(run, name: str, summary: str) -> argparse.ArgumentParser:
+        added = sub.add_parser(name, help=summary)
+        added.set_defaults(run=run)
+        return added
 
-    up = sub.add_parser("up", help="Start a target")
+    command(cmd_list, "list", "List all targets in the catalog")
+
+    up = command(cmd_up, "up", "Start a target")
     up.add_argument("name", help="Target name (see `labctl list`)")
-    up.add_argument(
-        "--no-port-check", action="store_true",
-        help="skip the host-port conflict probe and let docker report it",
-    )
+    up.add_argument("--no-port-check", action="store_true",
+                    help="skip the host-port conflict probe and let docker report it")
 
-    down = sub.add_parser("down", help="Stop a target")
-    down_group = down.add_mutually_exclusive_group()
-    down_group.add_argument("name", nargs="?", default=None,
-                            help="Target name (see `labctl list` or `labctl status`)")
-    down_group.add_argument(
-        "--all", action="store_true",
-        help="Stop every running labctl- container, in the catalog or not"
-    )
-    down.add_argument(
-        "--yes", action="store_true",
-        help="do not ask before stopping a container the catalog does not know"
-    )
+    down = command(cmd_down, "down", "Stop a target")
+    which = down.add_mutually_exclusive_group()
+    which.add_argument("name", nargs="?",
+                       help="Target name (see `labctl list` or `labctl status`)")
+    which.add_argument("--all", action="store_true",
+                       help="Stop every running labctl- container, in the catalog or not")
+    down.add_argument("--yes", action="store_true",
+                      help="do not ask before stopping a container the catalog does not know")
 
-    sub.add_parser("status", help="Show what is running, where it is bound and "
-                                  "whether it is contained")
+    command(cmd_status, "status",
+            "Show what is running, where it is bound and whether it is contained")
 
-    watch = sub.add_parser(
-        "watch",
-        help="Follow the access log and push each request to the SIEM")
-    watch.add_argument("--log-file", default=None,
+    logs = command(cmd_logs, "logs", "Show a running target's container logs")
+    logs.add_argument("name", help="Target name (see `labctl list`)")
+
+    watch = command(cmd_watch, "watch",
+                    "Follow the access log and push each request to the SIEM")
+    watch.add_argument("--log-file",
                        help="access log to follow (default: $LABCTL_ACCESS_LOG, "
                             "else the bundled labctl/data/lab-access.log)")
-    watch.add_argument("--target", default=None,
-                       help="tag the events with this target name")
+    watch.add_argument("--target", help="tag the events with this target name")
     watch.add_argument("--from-start", action="store_true",
-                       help="replay the whole file first, then follow. Safe to "
-                            "repeat: the SIEM derives event ids from content, "
-                            "so a replay is deduplicated rather than doubled")
+                       help="replay the whole file first, then follow. Safe to repeat: "
+                            "the SIEM does not count the same request twice")
     watch.add_argument("--poll-interval", type=_seconds, default=0.5,
                        help="seconds between checks (default 0.5)")
 
-    logs_parser = sub.add_parser("logs", help="Show a running target's container logs")
-    logs_parser.add_argument("name", help="Target name (see `labctl list`)")
-
-    attack = sub.add_parser(
-        "attack",
-        help="Send real attack traffic at a running target, for the IPS to capture")
+    attack = command(cmd_attack, "attack",
+                     "Send real attack traffic at a running target, for the IPS to capture")
     attack.add_argument("name", help="Target name (see `labctl list`)")
     attack.add_argument("--count", type=int, default=len(attacks.PAYLOADS),
-                        help=f"requests to send, cycling the payload set "
+                        help="requests to send, cycling the payload set "
                              f"(default {len(attacks.PAYLOADS)}, max {attacks.MAX_COUNT})")
-    attack.add_argument("--delay", type=float, default=0.2,
+    attack.add_argument("--delay", type=_delay, default=0.2,
                         help="seconds between requests (default 0.2, minimum "
                              f"{attacks.MIN_DELAY_SECONDS})")
     attack.add_argument("--list", action="store_true",
-                        help="print the payloads and the signature each should "
-                             "trip, send nothing")
-
+                        help="print the payloads and the pattern each carries, send nothing")
     return parser
 
 
-def cmd_list(args: argparse.Namespace, targets: dict[str, Target]) -> int:
-    if not targets:
-        print("No targets in catalog.")
-        return 0
+def _target(name: str) -> Target:
+    target = load_catalog().get(name)
+    if target is None:
+        raise LabctlError(f"Unknown target '{name}'. Run `labctl list` to see available targets.")
+    return target
 
-    docker_unavailable = False
+
+def _catalog_if_readable() -> dict[str, Target] | None:
+    """For the commands that work on what is running. A typo in the catalog
+    must not keep anyone from seeing or stopping a vulnerable container."""
     try:
-        running_names = set(list_running(targets))
-    except DockerError:
-        running_names = set()
-        docker_unavailable = True
+        return load_catalog()
+    except CatalogError as exc:
+        print(f"Warning: going on without the catalog. {exc}", file=sys.stderr)
+        return None
 
+
+def cmd_list(args: argparse.Namespace) -> int:
+    targets = load_catalog()
+    try:
+        running = {c.name for c in Docker().running()}
+        unknown = ""
+    except DockerError:
+        running, unknown = set(), " [docker unavailable]"
     for name, target in targets.items():
-        if docker_unavailable:
-            running = " [docker unavailable]"
-        else:
-            running = " [running]" if name in running_names else ""
-        print(f"{target.name}{running}")
+        print(f"{name}{' [running]' if name in running else unknown}")
         print(f"  {target.description}")
         ports = ", ".join(f"{h}->{c}" for c, h in target.ports.items())
         print(f"  image: {target.image}  ports: {ports}")
     return 0
 
 
-def cmd_up(args: argparse.Namespace, targets: dict[str, Target]) -> int:
-    target = targets.get(args.name)
-    if target is None:
-        print(f"Unknown target '{args.name}'. Run `labctl list` to see available targets.", file=sys.stderr)
-        return 1
-    try:
-        start(target, check_ports=not args.no_port_check)
-    except DockerError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        print(f"\nInterrupted; see `labctl status` for '{target.name}'.", file=sys.stderr)
-        return 1
-
+def cmd_up(args: argparse.Namespace) -> int:
+    target = _target(args.name)
+    Docker().start(target, check_ports=not args.no_port_check)
     print(f"Started '{target.name}' (bound to {LOOPBACK}).")
     for container_port, host_port in target.ports.items():
         print(f"  http://localhost:{host_port}  -> container port {container_port}")
@@ -147,159 +131,92 @@ def cmd_up(args: argparse.Namespace, targets: dict[str, Target]) -> int:
     return 0
 
 
-def _in_catalog(container: Container, targets: dict[str, Target]) -> bool:
-    """Whether the catalog accounts for a container, by name or by image.
+def _confirm_stop(container: Container) -> bool:
+    """Ask before stopping a container only its name ties to labctl."""
+    try:
+        reply = input(f"'{container.name}' ({container.image}) is not in the catalog. "
+                      f"Stop it? [y/N] ")
+        return reply.strip().lower() in ("y", "yes")
+    except (EOFError, OSError, RuntimeError):  # stdin empty, unreadable, closed
+        print()
+        return False  # nobody there to answer, which is not a yes
+
+
+def _known(containers: list[Container]) -> list[Container]:
+    """Those the catalog accounts for, by name or by image.
 
     By image too, so that renaming an entry does not make its running
     container look like somebody else's.
     """
-    return (container.name in targets
-            or any(container.image == t.image for t in targets.values()))
+    targets = _catalog_if_readable() or {}
+    images = {t.image for t in targets.values()}
+    return [c for c in containers if c.name in targets or c.image in images]
 
 
-def _confirm_stop(container: Container) -> bool:
-    """Ask before stopping a container only its name ties to labctl."""
-    prompt = (f"'{container.name}' ({container.image}) is not in the catalog. "
-              f"Stop it? [y/N] ")
-    try:
-        return input(prompt).strip().lower() in ("y", "yes")
-    except (EOFError, OSError, RuntimeError):  # stdin empty, unreadable, closed
-        # Nobody there to answer, which is not a yes.
-        print()
-        return False
-
-
-def cmd_down(args: argparse.Namespace, targets: dict[str, Target]) -> int:
+def cmd_down(args: argparse.Namespace) -> int:
     if not args.all and not args.name:
-        print("Error: specify a target name or use --all.", file=sys.stderr)
-        return 1
+        raise LabctlError("specify a target name or use --all.")
+    docker = Docker()
+    chosen = [c for c in docker.running() if args.all or c.name == args.name]
+    if args.name and not chosen:
+        target = _target(args.name)
+        raise LabctlError(f"'{target.name}' is not running")
+    if not chosen:
+        print("No labctl targets currently running.")
 
-    if args.all:
-        try:
-            running = running_containers()
-        except DockerError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-
-        if not running:
-            remove_idle_networks()
-            print("No labctl targets currently running.")
-            return 0
-
-        stopped: list[str] = []
-        kept: list[str] = []
-        failed: list[tuple[str, str]] = []
-        unsure: list[str] = []
-        # Known targets first, so an unanswered question about a stranger
-        # never leaves one of them up.
-        ordered = sorted(running, key=lambda c: not _in_catalog(c, targets))
-        for index, container in enumerate(ordered):
-            try:
-                if (args.yes or _in_catalog(container, targets)
-                        or _confirm_stop(container)):
-                    stop(container)
-                    stopped.append(container.name)
-                else:
-                    kept.append(container.name)
-            except DockerError as exc:
-                failed.append((container.name, str(exc)))
-            except KeyboardInterrupt:
-                # No to every question after it as well. The summary still has
-                # to say what was already stopped.
-                print()
-                unsure = [c.name for c in ordered[index:]]
-                break
-
-        remove_idle_networks()
-        if stopped:
-            print("Stopped:")
-            for name in stopped:
-                print(f"  {name}")
-        if failed:
-            print("Failed to stop:", file=sys.stderr)
-            for name, reason in failed:
-                print(f"  {name}: {reason}", file=sys.stderr)
-        if kept:
-            print("Still running (not in the catalog; --yes stops these too):",
-                  file=sys.stderr)
-            for name in kept:
-                print(f"  {name}", file=sys.stderr)
-        if unsure:
-            print("Interrupted; these may still be running (see `labctl status`):",
-                  file=sys.stderr)
-            for name in unsure:
-                print(f"  {name}", file=sys.stderr)
-        return 1 if failed or kept or unsure else 0
-
-    target: Target | Container | None = targets.get(args.name)
-    if target is None:
-        # Its entry may have been removed while it ran. `status` lists it, so
-        # the name it is listed under has to work here.
-        try:
-            target = next((c for c in running_containers() if c.name == args.name), None)
-        except DockerError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-        if target is None:
-            print(f"Unknown target '{args.name}'. Run `labctl list` to see "
-                  f"available targets.", file=sys.stderr)
-            return 1
-        try:
-            agreed = args.yes or _in_catalog(target, targets) or _confirm_stop(target)
-        except KeyboardInterrupt:
-            print()
-            agreed = False
-        if not agreed:
-            print(f"Left '{target.name}' running.", file=sys.stderr)
-            return 1
+    known = chosen if args.yes or not chosen else _known(chosen)
+    # Known ones first, so that an unanswered question leaves none of them up.
+    ordered = known + [c for c in chosen if c not in known]
+    done = failed = 0
     try:
-        stop(target)
-    except DockerError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
+        for container in ordered:
+            if container in known or _confirm_stop(container):
+                try:
+                    docker.stop(container)
+                    print(f"Stopped '{container.name}'.")
+                except DockerError as exc:
+                    print(f"Error: {exc}", file=sys.stderr)
+                    failed += 1
+            else:
+                print(f"Left '{container.name}' running (--yes stops it without asking).",
+                      file=sys.stderr)
+                failed += 1
+            done += 1
     except KeyboardInterrupt:
-        print(f"\nInterrupted; see `labctl status` for '{target.name}'.", file=sys.stderr)
-        return 1
-    print(f"Stopped '{target.name}'.")
-    return 0
+        names = ", ".join(c.name for c in ordered[done:])
+        print(f"\nInterrupted; may still be running (see `labctl status`): {names}",
+              file=sys.stderr)
+        failed += 1
+    if args.all:
+        docker.remove_idle_networks()
+    return 1 if failed else 0
 
 
-def cmd_status(args: argparse.Namespace, targets: dict[str, Target]) -> int:
-    try:
-        running = running_containers()
-    except DockerError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
+def cmd_status(args: argparse.Namespace) -> int:
+    docker = Docker()
+    running = docker.running()
     if not running:
         print("No labctl targets currently running.")
         return 0
+    targets = _catalog_if_readable()
+    reports = docker.report(running)
     print("Running:")
     for container in running:
-        note = ("" if container.name in targets
-                else f"  (name not in the catalog, image {container.image})")
-        print(f"  {container.name}{note}")
-        try:
-            bindings = published_bindings(container)
-        except DockerError as exc:
-            # One container that just went away should not hide the others.
-            print(f"      (ports unknown: {exc})")
-            continue
-        for container_port, hosts in sorted(bindings.items()):
-            for binding in hosts:
-                # Read back from docker, not inferred: a container started by
-                # an older labctl can still be on 0.0.0.0, and the only honest
-                # way to answer "is this exposed?" is to look.
-                exposed = not binding.startswith((f"{LOOPBACK}:", "[::1]:"))
-                flag = "  <-- EXPOSED beyond this machine" if exposed else ""
-                print(f"      {container_port} -> {binding}{flag}")
-        if not bindings:
-            print("      (no published ports reported by docker)")
-        try:
-            contained = is_contained(container)
-        except DockerError as exc:
-            print(f"      network: unknown ({exc})")
-            continue
-        if contained:
+        stray = targets is not None and container.name not in targets
+        print(f"  {container.name}"
+              + (f"  (name not in the catalog, image {container.image})" if stray else ""))
+        report = reports[container.container_name]
+        if isinstance(report.bindings, DockerError):
+            print(f"      (ports unknown: {report.bindings})")
+        else:
+            for binding in report.bindings:
+                print(f"      {binding}"
+                      + ("  <-- EXPOSED beyond this machine" if binding.exposed else ""))
+            if not report.bindings:
+                print("      (no published ports reported by docker)")
+        if isinstance(report.contained, DockerError):
+            print(f"      network: unknown ({report.contained})")
+        elif report.contained:
             print("      network: contained")
         else:
             print("      network: NOT CONTAINED  <-- may reach the internet or "
@@ -307,187 +224,88 @@ def cmd_status(args: argparse.Namespace, targets: dict[str, Target]) -> int:
     return 0
 
 
-def cmd_logs(args: argparse.Namespace, targets: dict[str, Target]) -> int:
-    target = targets.get(args.name)
-    if target is None:
-        print(f"Unknown target '{args.name}'. Run `labctl list` to see available targets.", file=sys.stderr)
-        return 1
-    try:
-        output = logs(target)
-    except DockerError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    print(output, end="")
+def cmd_logs(args: argparse.Namespace) -> int:
+    print(Docker().logs(_target(args.name)), end="")
     return 0
 
 
-def default_access_log() -> str:
-    """The access log `watch` follows when none is given.
-
-    Resolved inside the package, deliberately. This was first written to
-    import `default_log_path` from `tools/`, which is not part of the
-    installed distribution -- so `labctl watch` raised ModuleNotFoundError
-    everywhere except a source checkout, which is the one place it had been
-    tried.
-
-    A named function rather than an expression inside `cmd_watch`, so the
-    property can be tested directly without starting the follow loop and
-    without depending on how the package happens to be installed.
-    """
-    return (os.environ.get("LABCTL_ACCESS_LOG")
-            or str(pathlib.Path(__file__).resolve().parent / "data"
-                   / "lab-access.log"))
-
-
-def _collector_port_is_valid(siem) -> bool:
-    try:
-        siem.endpoint()
-    except ValueError:
-        return False
-    return True
-
-
-def cmd_watch(args: argparse.Namespace, targets: dict[str, Target]) -> int:
+def cmd_watch(args: argparse.Namespace) -> int:
     """Follow the access log, pushing each request to the SIEM as it arrives.
 
-    `telemetry.follow()` is where the SIEM emit happens, and before this
-    command nothing could run it -- so the live half of this project's SIEM
-    integration had no entry point. The SIEM's dashboard still filled up, because
-    the SIEM can also read the log file directly, which is exactly why the
-    gap was easy to miss.
-
-    Runs until interrupted. A SIEM that is down is not this sensor's problem:
-    the emit is fire-and-forget, so requests keep being parsed and counted
-    either way. What it must not do is look the same in both cases, so each
-    change is printed and the summary counts what was really handed over.
+    A SIEM that is down is not this sensor's problem, so requests are read and
+    counted either way. It must not look the same, though: each change is
+    printed, and the summary counts what was really handed over.
     """
-    from labctl import siem, telemetry
-
-    path = args.log_file or default_access_log()
+    path = args.log_file or telemetry.default_log_path()
+    collector = siem.Collector()
     print(f"watching {path}")
-    print(f"  SIEM transport: {siem.transport()}")
-    if siem.disabled():
-        print("  note: emit is disabled (LABCTL_SIEM_EMIT=0); "
-              "parsing only, nothing will be pushed")
-    elif not _collector_port_is_valid(siem):
-        print("  note: SOC_INGEST_PORT is not a port number; nothing will be "
-              "pushed")
-    elif siem.transport() == "import":
-        print("  note: no collector is answering. Until one does, soc_core "
-              "writes to\n        "
-              f"{os.environ.get('SOC_STORE_PATH', 'soc_events.db')} directly")
-    elif not siem.enabled():
-        print("  note: no collector is answering yet. It is tried again as "
-              "requests arrive;\n        those seen before it answers are not "
-              "sent (--from-start replays them)")
+    sending = collector.connected()
+    print(f"  SIEM: {collector.status()}")
     print("  Ctrl+C to stop", flush=True)
 
-    seen = attacks = sent = 0
-    sending = siem.enabled()
+    seen = hostile = sent = 0
     try:
-        for event in telemetry.follow(path, target=args.target,
-                                      poll_interval=args.poll_interval,
-                                      from_start=args.from_start, emit=True):
+        for event in telemetry.follow(path, target=args.target, from_start=args.from_start,
+                                      poll_interval=args.poll_interval):
+            taken = collector.send(event)
+            if taken != sending:
+                sending = taken
+                print(f"  SIEM: {collector.status()}", flush=True)
             seen += 1
-            if event.get("attack"):
-                attacks += 1
-            if event["siem_sent"]:
-                sent += 1
-            if event["siem_sent"] != sending:
-                sending = event["siem_sent"]
-                print("  SIEM: " + ("connected, sending from here on" if sending else
-                                    "not reachable, requests are not being sent"),
-                      flush=True)
-            print(f"  {seen:>6}  {event.get('method','?'):<6} "
-                  f"{str(event.get('path',''))[:48]:<48} "
-                  f"{event.get('attack') or ''}", flush=True)
+            sent += taken
+            hostile += event["attack"] is not None
+            print(f"  {seen:>6}  {event['method']:<6} {event['path'][:48]:<48} "
+                  f"{event['attack'] or ''}", flush=True)
     except KeyboardInterrupt:
         print()
     except OSError as exc:
-        print(f"Error: watch stopped: {exc}", file=sys.stderr)
-        return 1
-    print(f"stopped: {seen} request(s) seen, {attacks} classified as attacks, "
+        raise LabctlError(f"watch stopped: {exc}") from exc
+    finally:
+        collector.close()
+    print(f"stopped: {seen} request(s) seen, {hostile} classified as attacks, "
           f"{sent} handed to the SIEM")
     return 0
 
 
-def cmd_attack(args: argparse.Namespace, targets: dict[str, Target]) -> int:
-    """Send real attack requests at a running target.
-
-    The point is the IPS, not the target: these cross the loopback interface
-    as packets, which is the only way anything in this project exercises live
-    capture. Before this, `labctl up` started a container that fed the SIEM
-    nothing at all.
-    """
-    target = targets.get(args.name)
-    if target is None:
-        print(f"Unknown target '{args.name}'. Run `labctl list` to see "
-              f"available targets.", file=sys.stderr)
-        return 1
-
+def cmd_attack(args: argparse.Namespace) -> int:
+    target = _target(args.name)
     if args.list:
         print(f"{len(attacks.PAYLOADS)} payloads, drawn from the IPS signature set:\n")
         for payload in attacks.PAYLOADS:
             print(f"  {payload.label:<22} {payload.method:<5} {payload.path[:58]}")
             print(f"  {'':<22} carries: {payload.expects_pattern!r}")
-        print("\nEach carries a pattern from rules.json. The rule that fires "
-              "may be a\ndifferent one -- the matcher returns whichever "
-              "pattern ends earliest.")
+        print("\nEach carries a pattern from rules.json. The rule that fires may be a\n"
+              "different one: the matcher returns whichever pattern ends earliest.")
         return 0
 
-    try:
-        running = is_running(target)
-    except DockerError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    if not running:
-        print(f"Error: '{target.name}' is not running. Start it with "
-              f"`labctl up {target.name}`.", file=sys.stderr)
-        return 1
+    port, attempts = attacks.run(Docker(), target, count=args.count, delay=args.delay)
+    print(f"attacking {LOOPBACK}:{port} ({target.name})")
+    print(f"  {args.count} request(s), {args.delay}s apart, loopback only")
+    print("  for the IPS to see it, this must already be running, in IPS/: "
+          f"python tools/watch_lab.py {target.name}\n")
 
+    delivered = 0
+    errors: list[str] = []
     try:
-        host, port = attacks.resolve_endpoint(target)
-    except (DockerError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    print(f"attacking {host}:{port} ({target.name})")
-    print(f"  {args.count} request(s), {args.delay}s apart")
-    print("  loopback only -- the host is not configurable")
-    print("  the IPS needs IPS_EXTRA_PORTS to cover this port; "
-          f"for {port} that is IPS_EXTRA_PORTS={port}\n")
-
-    delivered = failed = 0
-    first_error: str | None = None
-    try:
-        for index, attempt in enumerate(
-                attacks.run(target, count=args.count, delay=args.delay), start=1):
+        for index, attempt in enumerate(attempts, start=1):
             if attempt.delivered:
                 delivered += 1
-                print(f"  {index:>4}  {attempt.status}  {attempt.payload.label:<22} "
-                      f"{attempt.payload.expects_pattern!r}", flush=True)
+                outcome = repr(attempt.payload.expects_pattern)
             else:
-                failed += 1
-                if first_error is None:
-                    first_error = attempt.error
-                print(f"  {index:>4}  ---  {attempt.payload.label:<22} "
-                      f"{attempt.error}", flush=True)
+                outcome = attempt.error
+                errors.append(outcome)
+            print(f"  {index:>4}  {attempt.status or '---'}  {attempt.payload.label:<22} "
+                  f"{outcome}", flush=True)
     except KeyboardInterrupt:
         print()
-    except (DockerError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
 
-    print(f"\nsent {delivered} request(s), {failed} failed")
-    if delivered and failed == 0:
-        print("Every request reached the target. If the IPS still reports 0 "
-              "packets,\nthe capture is the problem, not the traffic -- check "
-              f"IPS_EXTRA_PORTS covers {port}.")
-    if failed and not delivered:
-        print(f"Nothing reached {host}:{port}. First error: {first_error}\n"
-              f"The container reports as running, so check the published port "
-              f"with `labctl status`.", file=sys.stderr)
-        return 1
+    print(f"\nsent {delivered} request(s), {len(errors)} failed")
+    if delivered and not errors:
+        print("Every request reached the target. If the IPS still reports 0 captured,\n"
+              "the capture is the problem, not the traffic.")
+    if errors and not delivered:
+        raise LabctlError(f"nothing reached {LOOPBACK}:{port}. First error: {errors[0]}\n"
+                          "Check that the container is still up with `labctl status`.")
     return 0
 
 
@@ -499,25 +317,14 @@ def main(argv: list[str] | None = None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
 
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
+    args = build_parser().parse_args(argv)
     try:
-        targets = load_catalog()
-    except CatalogError as exc:
+        return args.run(args)
+    except LabctlError as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    handlers = {
-        "list": cmd_list,
-        "up": cmd_up,
-        "down": cmd_down,
-        "status": cmd_status,
-        "logs": cmd_logs,
-        "watch": cmd_watch,
-        "attack": cmd_attack,
-    }
-    return handlers[args.command](args, targets)
+    except KeyboardInterrupt:
+        print("\nInterrupted; see `labctl status`.", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":

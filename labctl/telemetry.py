@@ -1,31 +1,25 @@
-"""Parse and classify HTTP access-log traffic hitting lab targets.
+"""Reads a web access log: lines into events, events into attack classes.
 
-labctl spins up intentionally-vulnerable web apps (Juice Shop, DVWA, ...).
-This module turns the access logs those containers emit into structured
-request events, so the SIEM can show what traffic — benign and
-malicious — is actually reaching the practice range.
-
-Input format: the NCSA "combined" log format that Apache (DVWA) and nginx
-emit and that most web front-ends can be configured to produce:
+The format is the NCSA "combined" one that Apache (DVWA) and nginx write:
 
     IP - - [10/Jul/2026:12:00:00 +0000] "GET /path HTTP/1.1" 200 1234 "ref" "ua"
-
-Choosing the combined format (rather than a labctl-specific format) means
-the parser works against real container logs unchanged — labctl reads what
-the target already writes, and adds no logging requirement to the target.
 """
 from __future__ import annotations
 
+import os
 import re
+import time
 from collections.abc import Iterator
 from datetime import datetime
-from urllib.parse import unquote_plus as _unquote_plus
+from pathlib import Path
+from urllib.parse import unquote_plus
 
-from labctl import siem
+from labctl.generated_signatures import REGEX_SIGNATURES, SCANNER_UAS, SIGNATURES
 
-# One regex for the whole combined line. Non-greedy request/UA fields so an
-# embedded quote (attack payloads love quotes) can't swallow later fields;
-# the surrounding literal `" ` / ` "` anchors keep each field bounded.
+_REGEXES = [(label, [re.compile(p) for p in patterns]) for label, patterns in REGEX_SIGNATURES]
+
+# A quoted field ends at the first quote that is not escaped, so a quote inside
+# an attack cannot swallow the fields after it.
 _COMBINED_RE = re.compile(
     r'^(?P<ip>\S+) \S+ \S+ \[(?P<ts>[^\]]+)\] '
     r'"(?P<request>(?:[^"\\]|\\.)*)" '
@@ -36,56 +30,41 @@ _COMBINED_RE = re.compile(
 _TS_FORMAT = "%d/%b/%Y:%H:%M:%S %z"
 
 
-def parse_line(line: str, target: str | None = None) -> dict | None:
-    """Parse one combined-format access-log line into a dict, or None.
+def default_log_path() -> str:
+    """The access log `labctl watch` reads and the traffic simulator writes."""
+    return (os.environ.get("LABCTL_ACCESS_LOG")
+            or str(Path(__file__).resolve().parent / "data" / "lab-access.log"))
 
-    Args:
-        line: the raw log line.
-        target: optional labctl target name this log belongs to, so the
-            SIEM can attribute traffic per target.
-    """
+
+def parse_line(line: str, target: str | None = None) -> dict | None:
+    """One log line as an event of `target`'s, or None if it is not one."""
     m = _COMBINED_RE.match(line.strip())
     if not m:
         return None
-
-    ts_str = m.group("ts")
     try:
-        epoch = datetime.strptime(ts_str, _TS_FORMAT).timestamp()
+        epoch = datetime.strptime(m["ts"], _TS_FORMAT).timestamp()
     except ValueError:
-        # A malformed timestamp shouldn't discard an otherwise-useful line.
-        # The event keeps its raw `timestamp` string and is flagged by
-        # `epoch` being None.
-        epoch = None
-
-    request = m.group("request")
-    method, path, protocol = _split_request(request)
-
-    status = m.group("status")
-    size = m.group("size")
-
+        epoch = None  # the rest of the line is still worth having
+    method, path, protocol = _split_request(m["request"])
     return {
         "target": target,
-        "src_ip": m.group("ip"),
-        "timestamp": ts_str,
+        "src_ip": m["ip"],
+        "timestamp": m["ts"],
         "epoch": epoch,
         "method": method,
         "path": path,
         "protocol": protocol,
-        "status": int(status) if status.isdigit() else None,
-        "size": int(size) if size.isdigit() else 0,
-        "referer": m.group("referer") or "",
-        "user_agent": m.group("ua") or "",
-        "raw_request": request,
+        "status": int(m["status"]) if m["status"].isdigit() else None,
+        "size": int(m["size"]) if m["size"].isdigit() else 0,
+        "referer": m["referer"] or "",
+        "user_agent": m["ua"] or "",
+        "raw_request": m["request"],
     }
 
 
 def _split_request(request: str) -> tuple[str, str, str]:
-    """Split a request line 'METHOD path HTTP/x.y' defensively.
-
-    Malformed request lines are common in attack traffic (that's often the
-    point), so anything that doesn't split cleanly is returned as an unknown
-    method with the whole string as the path rather than raising.
-    """
+    """Split 'METHOD path HTTP/x.y'. Attacks often send a malformed one: that
+    becomes an unknown method with the whole string as its path."""
     parts = request.split(" ")
     if len(parts) >= 3:
         return parts[0], " ".join(parts[1:-1]), parts[-1]
@@ -94,124 +73,61 @@ def _split_request(request: str) -> tuple[str, str, str]:
     return "-", request, ""
 
 
-# Signature table. Generated from the soc-platform Sigma rule set -- see
-# labctl/generated_signatures.py. Hand-editing this table is
-# no longer the right move: edit the Sigma rule and recompile, so the IPS gets
-# the same change from the same source.
-#
-# The literal fallback keeps the classifier working, with the original
-# hand-written signatures, if the generated module is ever missing.
-try:
-    from labctl.generated_signatures import ATTACK_CLASSES as _ATTACK_CLASSES
-    from labctl.generated_signatures import SCANNER_UAS as _GENERATED_UAS
-    from labctl.generated_signatures import SIGNATURES as _GENERATED_SIGNATURES
-    _SIGNATURES = [(label, patterns) for label, patterns in _GENERATED_SIGNATURES]
-    try:
-        # Regex-shaped rules (remote file inclusion, AWS keys). A module
-        # generated before they existed has no such table.
-        from labctl.generated_signatures import REGEX_SIGNATURES as _GENERATED_REGEX
-    except ImportError:
-        _GENERATED_REGEX = []
-    _REGEX_SIGNATURES = [(label, tuple(re.compile(p) for p in patterns))
-                         for label, patterns in _GENERATED_REGEX]
-    _SCANNER_UAS = tuple(_GENERATED_UAS)
-    ATTACK_CLASSES = dict(_ATTACK_CLASSES)
-    SIGNATURES_SOURCE = "generated"
-except ImportError:  # pragma: no cover
-    _SIGNATURES = [
-        ("SQL Injection", ("' or '1'='1", "union select", " or 1=1", "'--",
-                           "waitfor delay", "; drop table")),
-        ("Cross-Site Scripting", ("<script", "javascript:", "onerror=", "onload=", "<svg")),
-        ("Path Traversal", ("../", "..\\", "/etc/passwd", "/etc/shadow",
-                            "\\windows\\system32")),
-        ("Command Injection", (";id", "|id", "$(", "&&whoami", ";cat ")),
-        ("Local/Remote File Include", ("php://", "file://", "=http://", "=https://")),
-    ]
-    _REGEX_SIGNATURES = []
-    _SCANNER_UAS = ("sqlmap", "nikto", "nmap", "nuclei", "dirbuster",
-                    "gobuster", "wpscan", "masscan", "hydra")
-    ATTACK_CLASSES = {}
-    SIGNATURES_SOURCE = "builtin"
-
-
 def _normalize(text: str) -> str:
-    """Return the searchable form of a request string.
+    """The text, and its percent-decoded form if that differs.
 
-    Percent-decodes **once**, then keeps both the raw and decoded forms so a
-    pattern matches whether or not the client encoded it. This closes the gap
-    found in Week 2: sqlmap sends `1%27%20OR%20%271%27=%271`, which never hit
-    the SQLi table because matching ran against the raw path.
-
-    Decoding once rather than recursively is deliberate. Recursive decoding
-    invents attacks that were never sent -- `%2525` collapses to `%`, and the
-    matcher ends up inspecting a string the client never transmitted.
+    Decoded once, not repeatedly: `%2525` would collapse to `%`, and the
+    matcher would inspect a string the client never sent.
     """
-    if not text:
-        return ""
-    try:
-        decoded = _unquote_plus(text)
-    except Exception:  # noqa: BLE001 - malformed encoding must not kill matching
-        return text
+    decoded = unquote_plus(text)
     return text if decoded == text else f"{text}\n{decoded}"
 
 
 def classify(event: dict) -> str | None:
-    """Return an attack-class label for a request event, or None if benign.
+    """The attack class of a request, or None if it looks harmless.
 
-    Scanner user-agents are reported even when the path looks benign, because
-    an automated scanner hitting the lab is itself the signal worth surfacing.
+    The signatures are compiled from the SIEM's Sigma rules; to change one,
+    edit the rule and recompile.
     """
-    searchable = _normalize(
-        f"{event.get('path', '')} {event.get('raw_request', '')}"
-    )
+    searchable = _normalize(f"{event['path']} {event['raw_request']}")
     # An attack can sit in a header as well. The SIEM searches these two, but
     # its Python collector takes no label from `labctl watch` to mean harmless.
     # The price: what a browser loads after an attack (stylesheets, images)
     # names the attacked page as its referer, and counts as an attack too.
-    headers = _normalize(f"{event.get('user_agent', '')}\n{event.get('referer', '')}")
+    headers = _normalize(f"{event['user_agent']}\n{event['referer']}")
     haystack = f"{searchable}\n{headers}".casefold()
-    for label, needles in _SIGNATURES:
+    for label, needles in SIGNATURES:
         if any(n in haystack for n in needles):
             return label
     # Case-sensitive, as Sigma's `re` is: an AWS key ID is upper case.
-    for label, patterns in _REGEX_SIGNATURES:
+    for label, patterns in _REGEXES:
         if any(p.search(searchable) for p in patterns):
             return label
-
-    ua = event.get("user_agent", "").casefold()
-    if any(tool in ua for tool in _SCANNER_UAS):
-        return "Automated Scanner"
-    return None
+    # A scanner is worth reporting even when the path looks harmless.
+    agent = event["user_agent"].casefold()
+    return "Automated Scanner" if any(tool in agent for tool in SCANNER_UAS) else None
 
 
-def annotate(event: dict) -> dict:
-    """Attach an 'attack' classification field to an event in place."""
-    event["attack"] = classify(event)
+def read_event(line: str, target: str | None = None) -> dict | None:
+    """`parse_line`, with the attack class under "attack"."""
+    event = parse_line(line, target)
+    if event:
+        event["attack"] = classify(event)
     return event
 
 
 def follow(path: str, target: str | None = None, poll_interval: float = 0.5,
-           from_start: bool = False, emit: bool = False) -> Iterator[dict]:
-    """Yield parsed+annotated events as they're appended (like `tail -f`).
+           from_start: bool = False) -> Iterator[dict]:
+    """Yield events as they are appended to the log, like `tail -f`.
 
-    Polls rather than using inotify so behaviour matches everywhere labctl
-    already runs (Linux/macOS/Windows). Starts at end-of-file by default so
-    history is not sent again; handles the file not existing yet and
-    truncation/rotation (size shrinks -> rewind).
-
-    `emit=True` also pushes each event to the SIEM. Off by default, so that
-    reading a log has no side effect. `labctl watch` turns it on.
-    Each event then carries `siem_sent`, whether the SIEM took it.
-
-    Only whole lines are consumed. A line caught mid-write used to be parsed
-    as a fragment (and dropped) with the offset moved past it.
+    Polls, so that it behaves the same on every system. Starts at the end of
+    the file unless `from_start`; a file that appears later or shrinks is read
+    from its first line. A line is taken only once it is whole.
     """
-    import os
-    import time
-
     position: int | None = None
     refused = 0
     while True:
+        chunk = b""
         try:
             size = os.path.getsize(path)
             if position is None:
@@ -220,34 +136,25 @@ def follow(path: str, target: str | None = None, poll_interval: float = 0.5,
                 position = 0 if from_start else size
             if size < position:  # rotated or truncated
                 position = 0
-            chunk = b""
             if size > position:
                 with open(path, "rb") as f:
                     f.seek(position)
                     chunk = f.read(size - position)
+            refused = 0
         except FileNotFoundError:
-            position = 0  # whatever appears here next is new from its start
-            time.sleep(poll_interval)
-            continue
+            position = 0
         except OSError:
             # Windows refuses a file that is being rotated, for a moment. One
             # that stays unreadable is the caller's problem to hear about.
             refused += 1
             if refused >= 5:
                 raise
-            time.sleep(poll_interval)
-            continue
-        refused = 0
 
-        if chunk:
-            consumed = chunk.rfind(b"\n") + 1
-            position += consumed
-            for raw in chunk[:consumed].splitlines():
-                parsed = parse_line(raw.decode("utf-8", errors="replace"),
-                                    target=target)
-                if parsed:
-                    event = annotate(parsed)
-                    if emit:
-                        event["siem_sent"] = siem.emit_request(event, target=target)
+        whole = chunk[:chunk.rfind(b"\n") + 1]
+        if whole:
+            position += len(whole)
+            for raw in whole.splitlines():
+                event = read_event(raw.decode("utf-8", errors="replace"), target)
+                if event:
                     yield event
         time.sleep(poll_interval)
