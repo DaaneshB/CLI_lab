@@ -6,9 +6,9 @@ Why this exists
 of the access log was the synthetic traffic simulator, so a *real* target
 produced no SIEM data at all -- its dashboard filled up anyway, from the
 simulator, which is why the gap went unnoticed. This closes the first half
-of it: real requests, over the loopback interface, where the IPS sniffer
-captures them as packets and writes detections to its own log, which
-`soc-ingest tail` already feeds into the store.
+of it: real requests to the target's loopback port. The IPS
+(`IPS/tools/watch_lab.py`) captures them in the target's network and writes detections to
+its own log, which `soc-ingest tail` already feeds into the store.
 
 That makes this the first thing in the project that exercises the live
 capture path end to end rather than replaying a file.
@@ -81,9 +81,9 @@ class Payload:
     def wire(self) -> str:
         """The request text an inspector sees, near enough for verification.
 
-        The IPS reassembles nothing: it matches on a single packet's payload.
-        For requests this small that is the request line, the headers and the
-        body in one segment, which is what this reproduces.
+        The IPS matches on what a packet carries. For requests this small that
+        is the request line, the headers and the body in one segment, which is
+        what this reproduces.
         """
         text = f"{self.method} {self.path} HTTP/1.1\r\n"
         if self.body is not None:

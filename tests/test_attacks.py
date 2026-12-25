@@ -2,7 +2,7 @@
 
 The one that earns its keep is
 `test_every_payload_trips_its_signature_in_the_real_ips_matcher`: it drives
-each payload's wire bytes through the IPS's own PatternMatcher, loaded from
+each payload's wire bytes through the IPS's own matcher, `ipsd match`, built in
 the sibling checkout. Everything else here could pass while the feature
 quietly detected nothing.
 """
@@ -10,8 +10,9 @@ quietly detected nothing.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
-import sys
+import subprocess
 
 import pytest
 
@@ -20,6 +21,27 @@ from labctl.catalog import Target
 
 IPS_ROOT = pathlib.Path(__file__).resolve().parents[2] / "IPS"
 RULES_PATH = IPS_ROOT / "Configurations" / "rules.json"
+IPSD = pathlib.Path(os.environ.get("IPSD_BIN") or IPS_ROOT / "ipsd" / "target" / "release"
+                    / ("ipsd.exe" if os.name == "nt" else "ipsd"))
+
+
+@pytest.fixture(scope="module")
+def fired() -> dict[str, list[dict]]:
+    """What the IPS says about each payload: its label -> the rules that fire,
+    the one that names the alert first."""
+    if not IPSD.exists():
+        missing = f"{IPSD} is not built (cargo build --release, in IPS/ipsd)"
+        if os.environ.get("LABCTL_REQUIRE_IPS"):
+            pytest.fail(missing)
+        pytest.skip(missing)
+    asked = "".join(json.dumps({"payload": p.wire(), "port": 80}) + "\n" for p in attacks.PAYLOADS)
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("IPS_", "SOC_"))}
+    answer = subprocess.run([str(IPSD), "match", "--rules", str(RULES_PATH)], input=asked,
+                            env=clean, capture_output=True, text=True, encoding="utf-8")
+    assert answer.returncode == 0, answer.stderr
+    found = [json.loads(line) for line in answer.stdout.splitlines()]
+    assert len(found) == len(attacks.PAYLOADS)
+    return {p.label: rules for p, rules in zip(attacks.PAYLOADS, found, strict=True)}
 
 
 def _target(ports=None) -> Target:
@@ -82,28 +104,14 @@ def test_no_payload_puts_a_space_in_the_request_line():
             f"put this payload in a body instead")
 
 
-@pytest.mark.skipif(not RULES_PATH.exists(),
-                    reason="IPS checkout not beside this one")
-def test_every_payload_trips_its_signature_in_the_real_ips_matcher():
+def test_every_payload_trips_its_signature_in_the_real_ips_matcher(fired):
     """End to end against the IPS's own matcher, not a reimplementation.
 
     A local copy of the matching rule would pass happily while the real one
     disagreed -- which is the failure this whole exercise keeps producing.
     """
-    sys.path.insert(0, str(IPS_ROOT))
-    try:
-        from Handling.matcher import PatternMatcher
-    except ImportError:  # pragma: no cover - depends on the sibling checkout
-        pytest.skip("IPS package not importable")
-    finally:
-        sys.path.pop(0)
-
-    rules = json.loads(RULES_PATH.read_text(encoding="utf-8"))
-    matcher = PatternMatcher(rules)
-
-    for payload in attacks.PAYLOADS:
-        rule, _ = matcher.find_matches(payload.wire(), 80)
-        assert rule is not None, f"{payload.label}: no signature matched"
+    for label, rules in fired.items():
+        assert rules, f"{label}: no signature matched"
 
 
 # --- safety ---------------------------------------------------------------
@@ -229,9 +237,7 @@ def test_the_delay_has_a_floor():
     assert all(s >= attacks.MIN_DELAY_SECONDS for s in slept)
 
 
-@pytest.mark.skipif(not RULES_PATH.exists(),
-                    reason="IPS checkout not beside this one")
-def test_the_rule_that_fires_need_not_be_the_one_written_for():
+def test_the_rule_that_fires_need_not_be_the_one_written_for(fired):
     """Documents a real property rather than asserting a wrong one.
 
     Aho-Corasick returns the pattern that ends earliest in the payload, so a
@@ -239,18 +245,8 @@ def test_the_rule_that_fires_need_not_be_the_one_written_for():
     reporting says which *pattern* a payload carries, not which rule will
     win, because the latter would be wrong for roughly half the set.
     """
-    sys.path.insert(0, str(IPS_ROOT))
-    try:
-        from Handling.matcher import PatternMatcher
-    except ImportError:  # pragma: no cover
-        pytest.skip("IPS package not importable")
-    finally:
-        sys.path.pop(0)
-
-    matcher = PatternMatcher(json.loads(RULES_PATH.read_text(encoding="utf-8")))
     payload = next(p for p in attacks.PAYLOADS if p.label == "secret-id-rsa")
-    rule, _ = matcher.find_matches(payload.wire(), 80)
-    assert rule is not None
-    assert rule["name"] != payload.expects_rule, (
+    assert fired[payload.label]
+    assert fired[payload.label][0]["name"] != payload.expects_rule, (
         "if this now matches, the earliest-ending-pattern behaviour changed "
         "and the reporting can be made more specific")
