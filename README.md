@@ -1,155 +1,210 @@
 # labctl
 
-A small CLI for spinning up and tearing down Docker-based vulnerable web
-app targets, for personal cybersecurity practice at home. One command to
-start a target, one to stop it -- no manual `docker run` flag-juggling
-every time you want to practice.
+Start a vulnerable web app in Docker with one command, attack it, and stop it
+with one command. For practicing security at home.
 
-**Status: v0.1 (MVP).** Starts and stops targets, sends attack
-traffic at them, and feeds an access log to the SIEM. No findings/notes
-tracking, no VM support, no recon integration yet. See "Roadmap" below.
+```bash
+labctl up juice-shop        # start a target
+labctl attack juice-shop    # send attacks at it
+labctl down juice-shop      # stop it
+```
 
-## Requirements
+Not installed yet? Start at [Set up](#set-up).
 
-- Python 3.10+
-- [Docker](https://docs.docker.com/get-docker/), installed and running,
-  with your user able to run `docker` without `sudo`. On Windows and macOS
-  that is Docker Desktop; start it before `labctl up`.
+| I want to | Go to |
+|---|---|
+| install it | [Set up](#set-up) |
+| run a target | [Use it](#use-it) |
+| see traffic in the SIEM | [See the traffic](#see-the-traffic) |
+| know what a target can reach | [Safety](#safety) |
+| change the code | [DOCUMENTATION.md](DOCUMENTATION.md) |
+
+**Status: v0.1 (MVP).** It starts and stops targets, attacks them, and feeds an
+access log to the SIEM. [What is missing](#not-in-v01) is at the end.
+
+## Set up
+
+**You need:**
+
+- Python 3.10 or newer
 - Git
+- [Docker](https://docs.docker.com/get-docker/), running, and usable without
+  `sudo`. On Windows and macOS that is Docker Desktop.
 
-## Setup
+**Windows (PowerShell):**
 
-On Windows, in PowerShell:
+1. Get the code and install it:
+
+   ```powershell
+   git clone https://github.com/DaaneshB/CLI_lab
+   cd CLI_lab
+   py -3 -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   pip install -e ".[dev]"
+   ```
+
+2. Start Docker Desktop.
+3. Check that it works: `labctl up juice-shop`
+
+If PowerShell says that running scripts is disabled, run this once, then
+activate again:
 
 ```powershell
-git clone https://github.com/DaaneshB/CLI_lab
-cd CLI_lab
-py -3 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 ```
 
-If PowerShell says that running scripts is disabled, allow it for your user
-once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then activate
-again. Every new terminal needs the `cd` and the activation line.
+**Linux or macOS:**
 
-On Linux or macOS:
+1. Get the code and install it:
 
-```bash
-git clone https://github.com/DaaneshB/CLI_lab
-cd CLI_lab
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-```
+   ```bash
+   git clone https://github.com/DaaneshB/CLI_lab
+   cd CLI_lab
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install -e ".[dev]"
+   ```
 
-If this checkout sits inside the [SIEM](https://github.com/DaaneshB/SIEM)'s,
-its `scripts\setup-venvs.ps1` sets up all three projects at once.
+2. On macOS, start Docker Desktop.
+3. Check that it works: `labctl up juice-shop`
 
-## Usage
+**In every new terminal**, run the `cd` line and the activation line again.
 
-One at a time; `watch` runs until Ctrl+C. The first `up` of a target downloads
-its image, which can take minutes and prints nothing until it is done.
+**Is this folder inside the [SIEM](https://github.com/DaaneshB/SIEM)'s?** Its
+`scripts\setup-venvs.ps1` sets up all three projects at once.
 
-```bash
-labctl list                   # see available targets
-labctl up juice-shop          # start a target (loopback only, no internet)
-labctl status                 # what's running, where it is bound, whether it is contained
-labctl logs juice-shop        # everything the container has written
-labctl attack juice-shop      # send attack requests at it, loopback only
-labctl watch                  # push the access log to the SIEM as it grows
-labctl down juice-shop        # stop it
-labctl down --all             # stop everything named labctl-, asking about strangers
-```
+**Rather not install it?** Run `pip install -r requirements.txt`, then
+`python -m labctl.cli <command>` from this folder.
 
-Or without installing it: `pip install -r requirements.txt`, then
-`python -m labctl.cli <command>` from the repo root.
+## Use it
 
-## Adding a target
+1. See the targets: `labctl list`
+2. Start one: `labctl up juice-shop`
 
-Targets live in `labctl/data/catalog.yaml` -- no code changes needed, just
-add an entry:
+   The first start downloads the image. That can take minutes and prints
+   nothing until it is done.
+3. Attack it: `labctl attack juice-shop`
+4. Stop it: `labctl down juice-shop`
 
-```yaml
-targets:
-  - name: my-target
-    image: some/vulnerable-image
-    description: "What it is and why it's useful to practice against"
-    ports:
-      80: 8081   # container_port: host_port
-    notes: "Any login creds or first-run steps"
-```
+| While it runs | |
+|---|---|
+| `labctl status` | what is running, where it is bound, whether it is contained |
+| `labctl logs juice-shop` | everything the container has written |
+| `labctl watch` | push the access log to the SIEM as it grows, until Ctrl+C |
+| `labctl down --all` | stop everything named `labctl-`, asking about strangers |
 
-## Safety note
+## See the traffic
 
-These are intentionally vulnerable applications.
+`labctl watch` sends each request to the SIEM, and the SIEM's dashboard shows
+it. labctl has no dashboard of its own.
 
-**Ports bind `127.0.0.1` only.** A target is reachable from this machine and
-nowhere else, and there is no option to change that. If the lab runs on a VM,
-reach it through an SSH tunnel (`ssh -L 3000:127.0.0.1:3000 <vm>`).
+1. Start the [SIEM](https://github.com/DaaneshB/SIEM)'s collector and
+   dashboard. Its README says how. This step is optional: without the SIEM,
+   `watch` prints each request and says that nothing is being sent.
+2. In terminal 1, in this folder with the environment active:
+   `labctl watch`
+3. In terminal 2, the same way:
+   `python tools/lab_traffic_simulator.py`
+4. With the SIEM running, open <http://127.0.0.1:5100>.
 
-**A target cannot call out.** Each one is alone on a network of its own, with
-no route to the internet or to another target, no name resolution and no raw
-sockets. `up` checks that and stops the target if it is not so.
+`watch` prints one line for each request, with the attack class if it is one.
 
-What it can still reach is the machine docker runs on: services there that
-listen on every interface, and ports that other containers publish on every
-interface. On Linux that machine is your host, so keep both on `127.0.0.1`. On
-Docker Desktop it is docker's own virtual machine. This is a fence around a web
-app, not a sandbox for malware.
+**Why a simulator?** A target started with `labctl up` keeps its log inside its
+container, so `watch` does not see it. For now the simulator writes the log. It
+needs no Docker and sends nothing over the network. labctl's classifier
+recognises every attack it writes.
 
-`labctl status` and `labctl down` ask docker, not the catalog. A container
-started by an older version can be on every interface, shown as `EXPOSED`, or on
-docker's shared network, shown as `NOT CONTAINED`: run `down` and `up` on it. One
-whose catalog entry has since been removed is still listed. If its image is not
-in the catalog either, `down` asks before stopping it (`--yes` answers for you).
-Both work with a catalog that cannot be read, so a typo in it never keeps a
-target running; `down` then asks about each one.
+<details>
+<summary>Options for <code>watch</code> and the simulator</summary>
 
-## Running tests
+**`watch`**
+
+- It starts with what is written from then on. `--from-start` reads the whole
+  log.
+- It reads the combined log format: what Apache, nginx and DVWA write.
+- It sends to the collector on `127.0.0.1:5140`.
+
+**Simulator**
+
+| Flag | Meaning |
+|---|---|
+| `--rate` | requests per second |
+| `--duration` | seconds; 0 runs until Ctrl+C |
+| `--attack-ratio` | share of requests that are attacks |
+| `--seed` | makes a run repeatable |
+| `--log-file` | another log path |
+
+Its made-up senders use RFC 5737 documentation addresses.
+
+**Both** use `labctl/data/lab-access.log`, unless `LABCTL_ACCESS_LOG` names
+another file.
+
+</details>
+
+## Add a target
+
+1. Open `labctl/data/catalog.yaml`.
+2. Add an entry. No code changes are needed:
+
+   ```yaml
+   targets:
+     - name: my-target
+       image: some/vulnerable-image
+       description: "What it is and why it's useful to practice against"
+       ports:
+         80: 8081   # container_port: host_port
+       notes: "Any login creds or first-run steps"
+   ```
+
+3. Start it: `labctl up my-target`
+
+## Safety
+
+**These apps are vulnerable on purpose.** labctl puts a fence around each one.
+It is a fence around a web app, not a sandbox for malware.
+
+- **Only this machine can reach a target.** Ports bind `127.0.0.1` only, and no
+  option changes that. If the lab runs on a VM, use an SSH tunnel:
+  `ssh -L 3000:127.0.0.1:3000 <vm>`.
+- **A target cannot call out.** Each one is alone on its own network: no
+  internet, no other target, no name resolution, no raw sockets. `up` checks
+  that, and stops the target if it is not so.
+- **A target can still reach the machine Docker runs on.** That means services
+  there that listen on every interface, and ports that other containers publish
+  on every interface. On Linux that machine is your host, so keep both on
+  `127.0.0.1`. On Docker Desktop it is Docker's own virtual machine.
+
+### If `status` shows a problem
+
+| `labctl status` says | Meaning | Do this |
+|---|---|---|
+| `EXPOSED` | an older version started it, and it is on every interface | `labctl down` it, then `labctl up` it |
+| `NOT CONTAINED` | an older version started it, and it is on Docker's shared network | `labctl down` it, then `labctl up` it |
+
+`status` and `down` ask Docker, not the catalog, so a catalog mistake never
+keeps a target running:
+
+- **Entry removed from the catalog:** the container is still listed.
+- **Image not in the catalog either:** `down` asks before it stops the
+  container. `--yes` answers for you.
+- **Catalog cannot be read:** both still work, and `down` asks about each
+  container.
+
+## Run the tests
 
 ```bash
 pytest
 ruff check .
 ```
 
-The tests use a stand-in for docker (`tests/fake_docker.py`), so they need no
-daemon and cannot show that yours works: run `labctl up juice-shop` once after
-setup. The attack payloads are also checked against the IPS's own matcher when
-that checkout is beside this one and `ipsd` is built.
+- **They need no Docker.** They use a stand-in, `tests/fake_docker.py`, so they
+  cannot show that your Docker works. `labctl up juice-shop` shows that.
+- **They also check the attacks against the IPS's own matcher**, when the IPS
+  checkout is beside this one and `ipsd` is built.
 
-How the code is organized is in [DOCUMENTATION.md](DOCUMENTATION.md).
+## Not in v0.1
 
-## Seeing the traffic
-
-labctl has no dashboard of its own. `labctl watch` follows an access log in the
-combined format (what Apache, nginx and DVWA write) and sends each request to
-the [SIEM](https://github.com/DaaneshB/SIEM)'s collector on `127.0.0.1:5140`,
-and the SIEM's dashboard shows it on <http://127.0.0.1:5100>. Its README says
-how to start both. The SIEM is optional: without it, `watch` prints each
-request and says that nothing is being sent.
-
-A target started with `labctl up` keeps its log inside its container, so
-`watch` does not see it. For now the log is written by the traffic simulator,
-which needs no Docker and sends nothing over the network. In two terminals,
-both in this folder with the environment active:
-
-```bash
-labctl watch                                  # terminal 1
-python tools/lab_traffic_simulator.py         # terminal 2
-```
-
-`watch` prints a line for each request, with the attack class if it is one. It
-starts with what is written from then on; `--from-start` reads the whole log.
-Both use `labctl/data/lab-access.log` unless `LABCTL_ACCESS_LOG` names another
-file. Every attack the simulator writes is one labctl's classifier recognises.
-
-Flags: `--rate` requests/sec, `--duration` seconds (0 = until Ctrl+C),
-`--attack-ratio`, `--seed` for reproducible runs, `--log-file` to override the
-path. Simulated sources use RFC 5737 documentation addresses.
-
-## Roadmap (not in v0.1)
-
-- Findings/notes log tied to each target and session
-- VM-based targets (VirtualBox/libvirt), not just Docker
-- Recon/scan runner (e.g. store `nmap` output against a target over time)
+- Findings and notes for each target and session
+- Targets in virtual machines (VirtualBox/libvirt), not just Docker
+- A recon and scan runner, for example to store `nmap` output for a target over
+  time
